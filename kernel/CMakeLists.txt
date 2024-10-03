@@ -30,6 +30,10 @@ if(CONFIG_KERNEL_ENABLE_ZEALFS_SUPPORT)
     endif()
 endif()
 
+if(CONFIG_KERNEL_ENABLE_FAT16_SUPPORT)
+    list(APPEND KERNEL_SRCS fs/fat16.asm)
+endif()
+
 if(CONFIG_ENABLE_EMULATION_HOSTFS)
     list(APPEND KERNEL_SRCS fs/hostfs.asm)
 endif()
