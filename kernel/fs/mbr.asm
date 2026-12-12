@@ -4,6 +4,12 @@
 
     INCLUDE "errors_h.asm"
 
+    SECTION KERNEL_BSS
+    ; Limit advertised by the current partition during a mount probe.
+    ; A direct volume has no MBR and uses zero.
+    PUBLIC mbr_partition_blocks
+mbr_partition_blocks: DEFS 4
+
     SECTION KERNEL_FS_TEXT
 
     ; Search the given partition type in the MBR header. If found, the first one will

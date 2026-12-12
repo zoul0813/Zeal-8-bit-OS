@@ -29,6 +29,7 @@
         EXTERN zos_disks_mount
         EXTERN zos_disks_mount_auto
         EXTERN zos_disk_read_exact
+        EXTERN zos_disk_write_exact
         EXTERN zos_disk_opendir
         EXTERN zos_disk_allocate_opndir
         EXTERN zos_disk_allocate_opnfile

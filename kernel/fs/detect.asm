@@ -134,10 +134,28 @@ mount_partition:
     or l
     ld (iy + 0), hl
     ld (iy + 2), de
+    jr z, @skip
+    ; BC points at the type. The sector count is eight bytes later.
+    ; Reject a zero length or a last LBA which wraps through sector zero.
+    ld hl, 8
+    add hl, bc
+    ld de, mbr_partition_blocks
+    ld bc, 4
+    ldir
+    ld hl, (mbr_partition_blocks)
+    ld de, (mbr_partition_blocks + 2)
+    ld a, h
+    or l
+    or d
+    or e
+    jr z, @skip
+    ld bc, (iy + 0)
+    add hl, bc
+    ex de, hl
+    ld bc, (iy + 2)
+    adc hl, bc
+    jr c, @skip
     pop bc
-    pop hl
-    jr z, @next
-    push hl
     push bc
     ld a, b
     call mount_volume
@@ -146,6 +164,10 @@ mount_partition:
     cp ERR_INVALID_FILESYSTEM
     jr z, @next
     jr @done
+@skip:
+    pop bc
+    pop hl
+    jr @next
 @missing:
     pop bc
     pop hl
@@ -155,6 +177,9 @@ mount_partition:
 @invalid:
     ld a, ERR_INVALID_FILESYSTEM
 @done:
+    ld hl, 0
+    ld (mbr_partition_blocks), hl
+    ld (mbr_partition_blocks + 2), hl
     ld hl, 66
     add hl, sp
     ld sp, hl

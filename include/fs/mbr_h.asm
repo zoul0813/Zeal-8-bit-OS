@@ -20,3 +20,4 @@
 
     ; Same as mbr_search_partition with HL pointing to the last 66 bytes.
     EXTERN mbr_search_table
+    EXTERN mbr_partition_blocks

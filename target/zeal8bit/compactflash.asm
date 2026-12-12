@@ -325,18 +325,80 @@ cf_not_implemented:
     ld a, ERR_NOT_IMPLEMENTED
     ret
 
-    ; API: Same as the read routine but for write. Not supported for CF (yet?).
+    ; Write one complete 512-byte sector in 8-bit LBA mode.
+        ; Parameters:
+        ;       A - DRIVER_OP_HAS_OFFSET
+        ;       DE - Source buffer
+        ;       BC - Byte count
+        ;       (SP) - Volume byte offset, high word first, consumed here
+        ; Returns:
+        ;       A - ERR_SUCCESS, ERR_INVALID_OFFSET or device error
+        ;       BC - Bytes written on success
+        ; Alters:
+        ;       AF, BC, DE, HL, CF registers and sector contents
 cf_write:
     or a
-    ld a, ERR_READ_ONLY
-    ; Directly return if the stack is cleaned
+    jp nz, cf_not_implemented
+    pop hl
+    ld (_cf_upper_addr), hl
+    pop hl
+    ld a, b
+    cp 2
+    jr nz, @invalid
+    ld a, h
+    and 1
+    or l
+    or c
+    jr nz, @invalid
+    ld a, 1
+    call cf_prepare_address_and_count
     ret nz
-    ; Clean the stack
-    pop hl
-    pop hl
+    ld a, COMMAND_WRITE_SECTORS
+    out (CF_REG_COMMAND), a
+    ; Wait until the card requests the data, including the time it
+    ; takes to assert DRQ after clearing BUSY.
+    ld bc, 0
+@wait:
+    in a, (CF_REG_STATUS)
+    bit STATUS_BUSY_BIT, a
+    jr nz, @retry
+    bit STATUS_ERR_BIT, a
+    jr nz, @error
+    bit STATUS_DRQ_BIT, a
+    jr nz, @transfer
+@retry:
+    dec bc
+    ld a, b
+    or c
+    jr nz, @wait
+@error:
+    ld a, ERR_FAILURE
     ret
-
-
+@transfer:
+    ex de, hl
+    ld bc, CF_REG_DATA
+    otir
+    otir
+    ld bc, 0
+@complete:
+    in a, (CF_REG_STATUS)
+    and (1 << STATUS_BUSY_BIT) | (1 << STATUS_DRQ_BIT)
+    jr z, @status
+    dec bc
+    ld a, b
+    or c
+    jr nz, @complete
+    jr @error
+@status:
+    in a, (CF_REG_STATUS)
+    and (1 << STATUS_DWF_BIT) | (1 << STATUS_ERR_BIT)
+    jr nz, @error
+    ld bc, CF_SECTOR_SIZE
+    ret
+@invalid:
+    ld a, ERR_INVALID_OFFSET
+    ret
+;
 
     SECTION KERNEL_BSS
     ; Number of 512 bytes sectors to read

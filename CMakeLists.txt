@@ -60,21 +60,11 @@ set_source_files_properties(${linkerscript} ${kernel_srcs} ${target_srcs}
 set_property(SOURCE kernel/fs/zealfs_v1.asm kernel/fs/zealfs_v2.asm APPEND PROPERTY
              OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/kernel/fs/zealfs_mount.asm")
 
-# Compile the shared reader in the filesystem section. Each wrapper is a
-# separate translation unit so private labels remain local to their module.
+# z80asm assembles the FAT16 modules together so their labels stay private.
 if(CONFIG_KERNEL_ENABLE_FAT16_SUPPORT)
-    set(FAT16_ASM "${CMAKE_SOURCE_DIR}/../asm" CACHE PATH "zeal-fat16 assembly directory")
-    include("${FAT16_ASM}/reader.cmake")
-    target_include_directories(os PRIVATE "${FAT16_ASM}/include")
-    set_property(SOURCE kernel/fs/fat16.asm APPEND PROPERTY OBJECT_DEPENDS
-                 "${FAT16_ASM}/include/fat16_h.asm")
-    foreach(module IN LISTS FAT16_MODULES)
-        set(source "${FAT16_ASM}/lib/${module}.asm")
-        set(wrapper "${CMAKE_CURRENT_BINARY_DIR}/fat16/${module}.asm")
-        file(GENERATE OUTPUT "${wrapper}" CONTENT "    SECTION KERNEL_FS_TEXT\n    INCLUDE \"${source}\"\n")
-        target_sources(os PRIVATE "${wrapper}")
-        set_source_files_properties("${wrapper}" PROPERTIES
-            OBJECT_DEPENDS "${source};${FAT16_ASM}/include/fat16_h.asm")
+    foreach(module layout_h volume math cluster path directory read metadata date blocks write entries time)
+        set_property(SOURCE kernel/fs/fat16/fat16.asm APPEND PROPERTY OBJECT_DEPENDS
+                     "${CMAKE_SOURCE_DIR}/kernel/fs/fat16/${module}.asm")
     endforeach()
 endif()
 

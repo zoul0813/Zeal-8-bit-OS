@@ -55,10 +55,36 @@ _zos_disks_init_opened_files:
         ;       AF, BC, DE, HL and destination
     PUBLIC zos_disk_read_exact
 zos_disk_read_exact:
+    GET_DRIVER_READ()
+    jr disk_transfer_exact
+;
+
+    ; Write an exact range using the same caller-owned offset as a read.
+        ; Parameters:
+        ;       HL - Disk driver
+        ;       DE - Source buffer
+        ;       BC - Byte count
+        ;       (SP + 2) - Byte offset, low word first
+        ; Returns:
+        ;       A - ERR_SUCCESS, driver error or ERR_FAILURE on a short write
+        ; Alters:
+        ;       AF, BC, DE, HL and disk contents
+    PUBLIC zos_disk_write_exact
+zos_disk_write_exact:
+    GET_DRIVER_WRITE()
+;
+
+    ; Call the selected driver and check the transfer count.
+        ; Parameters:
+        ;       HL - Driver entry point, other arguments as above
+        ; Returns:
+        ;       A - ERR_SUCCESS, driver error or ERR_FAILURE on a short transfer
+        ; Alters:
+        ;       AF, BC, DE, HL and destination
+disk_transfer_exact:
     push ix
     push iy
     push bc
-    GET_DRIVER_READ()
     push hl
     pop iy
     ld ix, 8
@@ -1543,4 +1569,5 @@ _disks_stat_type: DEFS 1
         ; Structure containing the opened file structure.
         ; Check disk_h.asm file for more info about this
         ; structure.
+        PUBLIC _disk_file_slot
 _disk_file_slot: DEFS CONFIG_KERNEL_MAX_OPENED_FILES * DISKS_OPN_FILE_STRUCT_SIZE
