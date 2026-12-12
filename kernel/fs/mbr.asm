@@ -4,7 +4,7 @@
 
     INCLUDE "errors_h.asm"
 
-    SECTION KERNEL_TEXT
+    SECTION KERNEL_FS_TEXT
 
     ; Search the given partition type in the MBR header. If found, the first oen will
     ; be returned. The LBA start partition will be returned, CHS is ignored.

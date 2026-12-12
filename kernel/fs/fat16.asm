@@ -33,7 +33,7 @@ disk:
 last_read:
     DEFS 4
 
-    SECTION KERNEL_TEXT
+    SECTION KERNEL_FS_TEXT
 
     ; Validate a volume before the disk layer assigns it a drive letter.
         ; Parameters:

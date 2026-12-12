@@ -9,7 +9,7 @@
 
     EXTERN _vfs_work_buffer
 
-    SECTION KERNEL_TEXT
+    SECTION KERNEL_FS_TEXT
 
     ; Probe a removable disk at sector zero, then check primary partitions
     ; if MBR support is enabled. Rawtable requires an explicit mount.

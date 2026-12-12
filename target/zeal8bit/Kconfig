@@ -30,6 +30,15 @@ menu "Zeal 8-bit Computer configuration"
             Disable this option to test no-MMU kernel. Video driver will be disabled, standard output will be done through UART.
 
 
+    config KERNEL_RAM_IMAGE
+        bool "Load filesystem drivers into kernel RAM at boot"
+        depends on KERNEL_TARGET_HAS_MMU
+        default n
+        help
+            Reserve the second ROM page for the initial kernel RAM image.
+            Filesystem code starts at 0xCC00 and shares the page with kernel
+            data and the stack. Place the ROM disk at page 2 or later.
+
     config TARGET_ENABLE_TFCARD
         bool
         prompt "Enable TF/microSD card driver"

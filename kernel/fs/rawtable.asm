@@ -41,7 +41,7 @@
         DEFC RAM_EXE_CODE = RAM_DRIVER_ADDR + 2 ; Reserve 2 bytes for the address
         DEFC RAM_BUFFER   = RAM_EXE_CODE + 3    ; Reserve 3 bytes for the jp code
 
-        SECTION KERNEL_TEXT
+        SECTION KERNEL_FS_TEXT
 
         ; Open a file from a disk that has a RAWTABLE filesystem
         ; Parameters:

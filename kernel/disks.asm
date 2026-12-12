@@ -22,9 +22,11 @@
 
         PUBLIC zos_disks_init
 zos_disks_init:
+    IF !CONFIG_KERNEL_RAM_IMAGE
         ; Set the default disk to A
         ld a, DISK_DEFAULT_LETTER
         ld (_disks_default), a
+    ENDIF
         ; Empty opened files
         ld a, DISKS_OPN_FILE_MAGIC_FREE
         ld b, CONFIG_KERNEL_MAX_OPENED_FILES
@@ -1525,9 +1527,15 @@ zos_disk_add_offset_bc:
         inc (hl)
         ret
 
-        SECTION KERNEL_BSS
         ; Letter of the default disk
+    IF CONFIG_KERNEL_RAM_IMAGE
+        SECTION KERNEL_DATA
+_disks_default: DEFB DISK_DEFAULT_LETTER
+        SECTION KERNEL_BSS
+    ELSE
+        SECTION KERNEL_BSS
 _disks_default: DEFS 1
+    ENDIF
 _disks: DEFS DISKS_MAX_COUNT * 2
 _disks_fs: DEFS DISKS_MAX_COUNT
         ; Store the type of file that is being stat-ed

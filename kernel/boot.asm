@@ -29,6 +29,26 @@
 
         PUBLIC zos_entry
 zos_entry:
+    IF CONFIG_KERNEL_RAM_IMAGE
+        ; Reset disabled interrupts. Do not use the stack until the whole
+        ; page has been copied. MMU_INIT installs its bitmap and RAM code
+        ; afterwards so neither is overwritten by the image.
+        MMU_MAP_KERNEL_RAM(MMU_PAGE_3)
+        MMU_GET_PAGE_NUMBER(MMU_PAGE_1)
+        ld d, a
+        ; The image is the physical page immediately after the kernel.
+        MMU_GET_PAGE_NUMBER(MMU_PAGE_0)
+        inc a
+        MMU_SET_PAGE_NUMBER(MMU_PAGE_1)
+        ; Save the original mapping in A. LDIR leaves A unchanged.
+        ld a, d
+        ld hl, KERN_MMU_PAGE1_VIRT_ADDR
+        ld de, CONFIG_KERNEL_RAM_START
+        ld bc, KERN_MMU_VIRT_PAGES_SIZE
+        ldir
+        MMU_SET_PAGE_NUMBER(MMU_PAGE_1)
+_zos_ram_image_ready:
+    ENDIF
         ; Before setting up the stack, we need to configure the MMU.
         ; This must be a macro and not a function as the SP has not been set up yet.
         ; This is also valid for no-MMU target that need to set up the memory beforehand.
@@ -48,7 +68,9 @@ zos_entry:
         call target_coldboot
     ENDIF
 
-        ; Kernel RAM BSS shall be wiped now
+    IF !CONFIG_KERNEL_RAM_IMAGE
+        ; The RAM image already supplies zeroes for both BSS sections.
+        ; Single-page kernels clear them after MMU initialization.
         ld hl, __KERNEL_BSS_head
         ld de, __KERNEL_BSS_head + 1
         ld bc, __KERNEL_BSS_size - 1
@@ -61,6 +83,7 @@ zos_entry:
         ld bc, __DRIVER_BSS_size - 1
         ld (hl), 0
         ldir
+    ENDIF
 
         ; Initialize the disk module
         call zos_disks_init

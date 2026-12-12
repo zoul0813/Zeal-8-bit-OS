@@ -11,7 +11,7 @@
     INCLUDE "strutils_h.asm"
     INCLUDE "fs/hostfs_h.asm"
 
-    SECTION KERNEL_TEXT
+    SECTION KERNEL_FS_TEXT
 
 
 wait_for_completion:
