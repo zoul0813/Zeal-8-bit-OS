@@ -6,7 +6,7 @@
 
     SECTION KERNEL_FS_TEXT
 
-    ; Search the given partition type in the MBR header. If found, the first oen will
+    ; Search the given partition type in the MBR header. If found, the first one will
     ; be returned. The LBA start partition will be returned, CHS is ignored.
     ; Parameters:
     ;   E  - Partition type to look for
@@ -15,6 +15,7 @@
     ;   A - ERR_SUCCESS if the partition was found
     ;       ERR_NO_SUCH_ENTRY if there is no such partition
     ;       ERR_INVALID_FILESYSTEM if the buffer is not an MBR
+    ;   BC - Address of the matching partition type on success
     ;   DEHL - LBA of the first absolute sector in the partition
     ; Alters:
     ;   A, BC, DE, HL
@@ -30,6 +31,7 @@ mbr_search_partition:
         ;       E - Partition type to find
         ; Returns:
         ;       A - ERR_SUCCESS, ERR_NO_SUCH_ENTRY or ERR_INVALID_FILESYSTEM
+        ;       BC - Address of the matching partition type on success
         ;       DEHL - Starting LBA on success
         ; Alters:
         ;       AF, BC, DE, HL
@@ -57,7 +59,7 @@ _mbr_search_next:
     ; Check the partition type
     ld a, (hl)
     cp e
-    jr z, _mbc_search_found
+    jr z, _mbr_search_found
     ; Not found, go to the next entry
     ; HL += C
     ld a, c
@@ -70,7 +72,9 @@ _mbr_search_next:
     ; Not found
     ld a, ERR_NO_SUCH_ENTRY
     ret
-_mbc_search_found:
+_mbr_search_found:
+    ld b, h
+    ld c, l
     ; Found a matching partition type! Skip the CHS address, get the LBA address
     inc hl  ; Skip partition type
     inc hl  ; CHS 0

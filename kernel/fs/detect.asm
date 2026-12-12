@@ -7,8 +7,6 @@
     INCLUDE "disks_h.asm"
     INCLUDE "fs/mbr_h.asm"
 
-    EXTERN _vfs_work_buffer
-
     SECTION KERNEL_FS_TEXT
 
     ; Probe a removable disk at sector zero, then check primary partitions
@@ -93,51 +91,79 @@ mount_volume:
         ; Alters:
         ;       AF, BC, DE, HL, starting LBA, VFS scratch and disk cache
 mount_partition:
+    ; Keep the table on the stack. Each filesystem uses _vfs_work_buffer
+    ; to validate its volume, which would overwrite the remaining entries.
+    ld hl, -66
+    add hl, sp
+    ld sp, hl
+    ex de, hl
     push af
-    ; Read the four partition entries and the MBR signature.
     ld hl, 0
     push hl
     ld hl, 446
     push hl
     ld bc, 66
-    ld de, _vfs_work_buffer
     push ix
     pop hl
     call zos_disk_read_exact
     pop hl
     pop hl
-    pop bc
+    pop bc                          ; B = drive letter
     or a
-    ret nz
-    push bc
-    ld bc, partition_types
+    jr nz, @done
+    ld hl, partition_types
 @next:
-    ld a, (bc)
-    inc bc
+    ld e, (hl)
+    ld a, e
     or a
     jr z, @invalid
-    ld e, a
+    push hl
     push bc
-    ld hl, _vfs_work_buffer
+    ld hl, 4                        ; Skip the saved registers
+    add hl, sp
     call mbr_search_table
-    pop bc
-    cp ERR_NO_SUCH_ENTRY
-    jr z, @next
     or a
-    jr nz, @invalid
+    jr nz, @missing
+
+    ; Clear the type in our copy so the next search can find another
+    ; partition of the same type, even if this entry has a zero LBA.
+    ld (bc), a
     ld a, d
     or e
     or h
     or l
-    jr z, @invalid
     ld (iy + 0), hl
     ld (iy + 2), de
     pop bc
+    pop hl
+    jr z, @next
+    push hl
+    push bc
     ld a, b
-    jp mount_volume
-@invalid:
+    call mount_volume
     pop bc
+    pop hl
+    cp ERR_INVALID_FILESYSTEM
+    jr z, @next
+    jr @done
+@missing:
+    pop bc
+    pop hl
+    inc hl
+    cp ERR_NO_SUCH_ENTRY
+    jr z, @next
+@invalid:
     ld a, ERR_INVALID_FILESYSTEM
+@done:
+    ld hl, 66
+    add hl, sp
+    ld sp, hl
+    ; Keep the partition base only when the volume mounted successfully.
+    or a
+    ret z
+    ld hl, 0
+    ld (iy + 0), hl
+    ld (iy + 2), hl
     ret
 ;
 

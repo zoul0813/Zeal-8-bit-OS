@@ -381,15 +381,24 @@ tf_card_read_block:
     xor a
     ret
 @_read_different_block:
-    ; The block we are going to read is different than the former one, save it
     pop de
     pop hl
 @_read_different_block_popped:
+    ; Invalidate the old block while filling rd_buf. Only cache the new
+    ; address after a successful read so a failed request can be retried.
+    ld a, 0xFF
+    ld (cache_block_addr + 3), a
+    push hl
+    push de
+    ld bc, 512
+    call @_read_no_cache
+    pop de
+    pop hl
+    or a
+    ret nz
     ld (cache_block_addr), hl
     ld (cache_block_addr + 2), de
-    ; Set the size to 512 if the cache must be used
-    ld bc, 512
-    ; Continue the routine normally
+    ret
 @_read_no_cache:
     push bc
     ; Map the SPI controller

@@ -17,7 +17,8 @@ else()
     unset(config CACHE)  # Clear it so it's not reused
 endif()
 message(STATUS "Using config file: ${CONFIG_FILE}")
-set(CONFIG_ASM "include/osconfig.asm")
+# Different kernel profiles may be built from the same checkout.
+set(CONFIG_ASM "${CMAKE_CURRENT_BINARY_DIR}/osconfig.asm")
 set(VERSION_FILE "${CMAKE_BINARY_DIR}/version.txt")
 
 find_program(PYTHON NAMES python3 REQUIRED)
@@ -54,7 +55,7 @@ if(linkerscript STREQUAL "")
 endif()
 target_sources(${OS_TARGET} PUBLIC ${linkerscript} ${kernel_srcs} ${target_srcs})
 set_source_files_properties(${linkerscript} ${kernel_srcs} ${target_srcs}
-                            OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/${CONFIG_ASM})
+                            OBJECT_DEPENDS ${CONFIG_ASM})
 
 set_property(SOURCE kernel/fs/zealfs_v1.asm kernel/fs/zealfs_v2.asm APPEND PROPERTY
              OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/kernel/fs/zealfs_mount.asm")
@@ -79,6 +80,7 @@ endif()
 
 # Set the include directories
 target_include_directories(${OS_TARGET} PUBLIC
+                           "${CMAKE_CURRENT_BINARY_DIR}"
                            "${CMAKE_SOURCE_DIR}/include/"
                            ${kernel_includes}
                            ${target_includes})
@@ -104,8 +106,8 @@ add_custom_target(alldefconfig
 # Also make `alldefconfig` a command so that the asm config is linked to it. If the build is launched without
 # having the config asm file, this command will be used
 add_custom_command(
-    OUTPUT ${CMAKE_SOURCE_DIR}/${CONFIG_ASM}
-    COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tools/config_to_asm.py ${CONFIG_FILE} ${CMAKE_SOURCE_DIR}/${CONFIG_ASM}
+    OUTPUT ${CONFIG_ASM}
+    COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tools/config_to_asm.py ${CONFIG_FILE} ${CONFIG_ASM}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${CONFIG_FILE} ${CMAKE_CURRENT_BINARY_DIR}/kernel.conf ${CMAKE_SOURCE_DIR}/tools/config_to_asm.py
     COMMENT "Generate osconfig.asm"

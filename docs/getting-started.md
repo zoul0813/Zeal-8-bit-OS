@@ -40,7 +40,7 @@ Or you can also run following command instead to use the default config:
 cmake --build build --target alldefconfig
 ```
 
-If everything goes well, an `os.conf` file containing the default configuration is generated. It will be converted into `include/osconfig.asm` when the OS is built.
+If everything goes well, an `os.conf` file containing the default configuration is generated. The build generates `osconfig.asm` in the selected build directory so each kernel profile has its own configuration.
 
 ## Building
 
