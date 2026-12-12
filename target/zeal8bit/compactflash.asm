@@ -122,7 +122,7 @@ cf_deinit:
     ret
 
 
-    ; Read function, called every time the filesystem needs data from the rom disk.
+    ; Read a byte range from the mounted CompactFlash volume.
     ; Parameters:
     ;       A  - DRIVER_OP_HAS_OFFSET (0) if the stack has a 32-bit offset to pop
     ;            DRIVER_OP_NO_OFFSET  (1) if the stack is clean, nothing to pop.
@@ -148,7 +148,6 @@ cf_read:
     pop hl  ; Lower 16-bit offset
     ; Check the total amount of sectors to process.
     call cf_process_sec_cnt
-    ; ld (_cf_sec_cnt), a
     ; Write to the Compact Flash the LBA address and the sector count
     call cf_prepare_address_and_count
     ret nz
@@ -305,6 +304,7 @@ cf_prepare_address_and_count:
     out (CF_REG_LBA_16), a
     ld a, (_cf_start_lba + 3)
     adc a, 0
+    jr c, @overflow
     cp 0x10
     jr nc, @overflow
     or 0xe0                 ; Drive 0, LBA mode
@@ -325,17 +325,17 @@ cf_not_implemented:
     ld a, ERR_NOT_IMPLEMENTED
     ret
 
-    ; Write one complete 512-byte sector in 8-bit LBA mode.
-        ; Parameters:
-        ;       A - DRIVER_OP_HAS_OFFSET
-        ;       DE - Source buffer
-        ;       BC - Byte count
-        ;       (SP) - Volume byte offset, high word first, consumed here
-        ; Returns:
-        ;       A - ERR_SUCCESS, ERR_INVALID_OFFSET or device error
-        ;       BC - Bytes written on success
-        ; Alters:
-        ;       AF, BC, DE, HL, CF registers and sector contents
+    ; Write a byte range, preserving the rest of the first and last sectors.
+    ; Parameters:
+    ;       A - DRIVER_OP_HAS_OFFSET
+    ;       DE - Source buffer
+    ;       BC - Byte count, at most 16 KiB
+    ;       (SP) - Volume byte offset, high word first, consumed here
+    ; Returns:
+    ;       A - ERR_SUCCESS, ERR_INVALID_OFFSET or device error
+    ;       BC - Bytes written on success
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and sector contents
 cf_write:
     or a
     jp nz, cf_not_implemented
@@ -343,42 +343,155 @@ cf_write:
     ld (_cf_upper_addr), hl
     pop hl
     ld a, b
-    cp 2
-    jr nz, @invalid
+    or c
+    ret z
+    ; Reject a range whose last byte wraps past the 32-bit volume offset.
+    push bc
+    push hl
+    dec bc
+    add hl, bc
+    ld hl, (_cf_upper_addr)
+    ld bc, 0
+    adc hl, bc
+    pop hl
+    pop bc
+    ld a, ERR_INVALID_OFFSET
+    ret c
+    push bc
+@next:
+    ld (_cf_lower_addr), hl
+    push bc
+    push de
+    ; Limit this piece to 512 - (offset % 512).
     ld a, h
     and 1
-    or l
-    or c
-    jr nz, @invalid
-    ld a, 1
-    call cf_prepare_address_and_count
-    ret nz
-    ld a, COMMAND_WRITE_SECTORS
-    out (CF_REG_COMMAND), a
-    ; Wait until the card requests the data, including the time it
-    ; takes to assert DRQ after clearing BUSY.
-    ld bc, 0
-@wait:
-    in a, (CF_REG_STATUS)
-    bit STATUS_BUSY_BIT, a
-    jr nz, @retry
-    bit STATUS_ERR_BIT, a
+    ld h, a
+    ex de, hl
+    ld hl, CF_SECTOR_SIZE
+    sbc hl, de
+    sbc hl, bc
+    jr nc, @piece
+    add hl, bc
+    ld bc, hl
+@piece:
+    pop de
+    push de
+    push bc
+    call cf_write_piece
+    pop bc
+    pop hl
+    or a
     jr nz, @error
-    bit STATUS_DRQ_BIT, a
-    jr nz, @transfer
-@retry:
-    dec bc
-    ld a, b
-    or c
-    jr nz, @wait
+    ; Advance the source and subtract this piece from the remaining count.
+    add hl, bc
+    ex (sp), hl
+    or a
+    sbc hl, bc
+    pop de
+    jr z, @done
+    ; Another piece starts on the next sector boundary.
+    push hl
+    ld hl, (_cf_lower_addr)
+    add hl, bc
+    pop bc
+    jr nc, @next
+    push hl
+    ld hl, (_cf_upper_addr)
+    inc hl
+    ld (_cf_upper_addr), hl
+    pop hl
+    jr @next
 @error:
-    ld a, ERR_FAILURE
+    pop bc
+@done:
+    pop bc
     ret
-@transfer:
+
+    ; Merge a partial write into one sector. A full sector goes directly
+    ; from the caller to the card. Only partial writes need stack space.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       DE - Source buffer
+    ;       BC - Nonzero byte count within the current sector
+    ; Returns:
+    ;       A - ERR_SUCCESS or driver error
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and sector contents
+cf_write_piece:
+    ld a, b
+    cp CF_SECTOR_SIZE / 256
+    jp z, cf_write_sector
+    ld hl, -CF_SECTOR_SIZE
+    add hl, sp
+    ld sp, hl
+    push de
+    push bc
+    ex de, hl
+    call cf_read_sector
+    pop bc
+    pop de
+    or a
+    jr nz, @release
+    ld hl, (_cf_lower_addr)
+    ld a, h
+    and 1
+    ld h, a
+    add hl, sp
+    ex de, hl
+    ldir
+    ld hl, 0
+    add hl, sp
+    ex de, hl
+    call cf_write_sector
+@release:
+    ld hl, CF_SECTOR_SIZE
+    add hl, sp
+    ld sp, hl
+    ret
+
+    ; Read a complete sector before modifying any of its bytes.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       DE - Destination for one sector
+    ; Returns:
+    ;       A - ERR_SUCCESS or driver error
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and destination
+cf_read_sector:
+    ld c, COMMAND_READ_SECTORS
+    call cf_start_sector
+    ret nz
+    ex de, hl
+    ld bc, CF_REG_DATA
+    inir
+    inir
+    jr cf_finish_sector
+
+    ; Write one complete sector in 8-bit LBA mode.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       DE - Source for one sector
+    ; Returns:
+    ;       A - ERR_SUCCESS or driver error
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and sector contents
+cf_write_sector:
+    ld c, COMMAND_WRITE_SECTORS
+    call cf_start_sector
+    ret nz
     ex de, hl
     ld bc, CF_REG_DATA
     otir
     otir
+
+    ; Wait for the data phase to end before programming the next LBA.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or ERR_FAILURE on timeout or device error
+    ; Alters:
+    ;       AF, BC
+cf_finish_sector:
     ld bc, 0
 @complete:
     in a, (CF_REG_STATUS)
@@ -388,21 +501,61 @@ cf_write:
     ld a, b
     or c
     jr nz, @complete
-    jr @error
+    jr cf_sector_error
 @status:
     in a, (CF_REG_STATUS)
     and (1 << STATUS_DWF_BIT) | (1 << STATUS_ERR_BIT)
-    jr nz, @error
-    ld bc, CF_SECTOR_SIZE
+    ret z
+    jr cf_sector_error
+
+    ; Select the sector containing the byte offset and wait for data.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       C - Read or write command
+    ; Returns:
+    ;       A - ERR_SUCCESS with Z set, ERR_INVALID_OFFSET or ERR_FAILURE with NZ
+    ; Alters:
+    ;       AF, BC, HL and CF registers
+cf_start_sector:
+    ld hl, (_cf_lower_addr)
+    ld a, 1
+    call cf_prepare_address_and_count
+    ret nz
+    ld a, c
+    out (CF_REG_COMMAND), a
+    ; The card can clear BUSY before asserting DRQ.
+    ld bc, 0
+@wait:
+    in a, (CF_REG_STATUS)
+    bit STATUS_BUSY_BIT, a
+    jr nz, @retry
+    bit STATUS_ERR_BIT, a
+    jr nz, cf_sector_error
+    bit STATUS_DRQ_BIT, a
+    jr z, @retry
+    xor a
     ret
-@invalid:
-    ld a, ERR_INVALID_OFFSET
+@retry:
+    dec bc
+    ld a, b
+    or c
+    jr nz, @wait
+
+    ; Return a failed sector transfer to the caller.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_FAILURE with NZ set
+    ; Alters:
+    ;       AF
+cf_sector_error:
+    ld a, ERR_FAILURE
+    or a
     ret
-;
 
     SECTION KERNEL_BSS
-    ; Number of 512 bytes sectors to read
-_cf_sec_cnt: DEFS 1
+    ; Retain the byte offset across both commands of a partial write.
+_cf_lower_addr: DEFS 2
     ; Number of bytes to ignore during a read
 _cf_ignore_before: DEFS 2
     ; Total number of bytes to ignore after the read is performed (at most 511)
