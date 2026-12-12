@@ -9,11 +9,6 @@
     INCLUDE "disks_h.asm"
     INCLUDE "tf_h.asm"
     INCLUDE "log_h.asm"
-    INCLUDE "fs/mbr_h.asm"
-
-    INCLUDE "strutils_h.asm"
-
-    EXTERN byte_to_ascii
 
     DEFC TF_DISK_LETTER = 'T'
     DEFC COMMAND0_RETRY = 32
@@ -57,68 +52,23 @@ tf_init:
     cp TFCARD_ERR_NOT_SUPPORTED
     jr nc, _tf_init_not_compatible
 
-    ; Read a block from the TFcard
-    ; Set the buffer to store the result in
-    ld hl, rd_buf
-    ld (rd_block_arg), hl
-    ; Address of the block (DEHL)
-    ld de, 0
-    ld hl, 0
-    ; Size of the data to read (the rest will be ignored)
-    ld bc, 512
-    xor a   ; No cache
-    call tf_card_read_block
-
-    ; Check the MBR for a ZealFS partition
-    ld hl, rd_buf
-    ld e, 'Z'
-    call mbr_search_partition
-    cp ERR_NO_SUCH_ENTRY
-    jr z, _tf_init_part_not_found
-    cp ERR_INVALID_FILESYSTEM
-    jr z, _tf_init_no_mbr
-
-    ; Save the starting sector LBA
-    ld (_tf_start_lba), hl
-    ld (_tf_start_lba + 2), de
-
-    ld a, l
-    push af
-    ld a, h
-    push af
-    ld a, e
-    push af
-    ld a, d
-    push af
-    ld hl, _addr
-    ld de, rd_buf
-    call strformat
-    ex de, hl
-    call zos_log_info
-
-    ; Register the disk as ZealFS v2
+    ; Invalidate the cache before probing sector zero.
+    ld a, 0xff
+    ld (cache_block_addr + 3), a
     ld a, TF_DISK_LETTER
-    ; Put the file system in E (rawtable)
-    ld e, FS_ZEALFS
     ld hl, _tf_driver
-    call zos_disks_mount
+    ld de, _tf_start_lba
+    call zos_disks_mount_auto
+    or a
+    ret nz
 
     ; Return ERR_DRIVER_HIDDEN as we don't want this driver to be
     ; directly used by users as a block device (yet?).
     ld a, ERR_DRIVER_HIDDEN
     ret
 
-_addr:
-    DEFM "LBA ", FORMAT_U8_HEX, FORMAT_U8_HEX, FORMAT_U8_HEX, FORMAT_U8_HEX, "\n", 0
-
 _tf_init_not_compatible:
     ld hl, _not_compatible
-    jr _tf_warn
-_tf_init_part_not_found:
-    ld hl, _part_not_found_str
-    jr _tf_warn
-_tf_init_no_mbr:
-    ld hl, _no_mbr_found
     jr _tf_warn
 _tf_init_not_found:
     ld hl, _not_found_str
@@ -127,10 +77,8 @@ _tf_warn:
     call zos_log_warning
     ld a, b
     ret
-_no_mbr_found: DEFM "TF: no MBR found\n", 0
 _not_compatible: DEFM "TF: incompatible version\n", 0
 _not_found_str:  DEFM "TF: not found\n", 0
-_part_not_found_str:  DEFM "TF: partition not found\n", 0
 
 
 
@@ -585,13 +533,14 @@ _tf_card_deassert_pop:
     ;   HL - Number of bytes to ignore
     ;   E - Control register value to start a transfer
 _tf_read_ignore:
-    ; Divide HL by 8, round down sicne it means we read the L % 8 byte above
+    ; Round down. The last eight-byte transfer already consumed the remainder.
     ld a, l
     srl h
     rra
     srl a
     srl a
-    ; Number of 8-byte blocks to read in B
+    ; A 505-511 byte read has no complete transfer left to discard.
+    ret z
     ld b, a
 _ignore_loop:
     ld a, e

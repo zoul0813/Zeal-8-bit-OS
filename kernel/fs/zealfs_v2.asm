@@ -110,6 +110,8 @@
 
     SECTION KERNEL_TEXT
 
+    INCLUDE "zealfs_mount.asm"
+
     ; Get the size of the filesystem header
     ; NOTE: Arithmetic tested and working
     ; Parameters:

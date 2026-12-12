@@ -32,7 +32,7 @@
     DEFC zos_fs_fat16_rm      = zos_fat16_rm
     DEFC zos_fs_fat16_mount   = zos_fat16_mount
 
-    ELSE ; !CONFIG_KERNEL_ENABLE_fat16_SUPPORT
+    ELSE ; !CONFIG_KERNEL_ENABLE_FAT16_SUPPORT
 
     DEFC zos_fs_fat16_open    = zos_disk_fs_not_supported
     DEFC zos_fs_fat16_read    = zos_disk_fs_not_supported
@@ -43,9 +43,9 @@
     DEFC zos_fs_fat16_close   = zos_disk_fs_not_supported
     DEFC zos_fs_fat16_mkdir   = zos_disk_fs_not_supported
     DEFC zos_fs_fat16_rm      = zos_disk_fs_not_supported
-    DEFC zos_fs_at16_mount    = zos_disk_fs_not_supported
+    DEFC zos_fs_fat16_mount   = zos_disk_fs_not_supported
 
     ENDIF ; CONFIG_KERNEL_ENABLE_FAT16_SUPPORT
 
 
-    ENDIF ; FAT16_H
+    ENDIF ; FAT16FS_H

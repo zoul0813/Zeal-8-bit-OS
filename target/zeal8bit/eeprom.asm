@@ -11,7 +11,6 @@
     INCLUDE "interrupt_h.asm"
     INCLUDE "i2c_h.asm"
     INCLUDE "log_h.asm"
-    INCLUDE "fs/zealfs_h.asm"
 
     DEFC I2C_EEPROM_DISK_LETTER = 'B'
     DEFC I2C_EEPROM_ADDRESS = 0x50
@@ -20,45 +19,33 @@
 
     SECTION KERNEL_DRV_TEXT
 eeprom_init:
-    ; Before mounting the disk, make sure it is formatted. To do so, read the first two bytes.
-    ; Re-use the same buffer for write and reads.
-    ld hl, 0
-    ld (_eeprom_buffer), hl
-    ld (_eeprom_offset), hl
-    ld hl, _eeprom_buffer
-    ld d, h
-    ld e, l
-    ld bc, 0x0202 ; B and C set to 2
-    ld a, I2C_EEPROM_ADDRESS
-    call i2c_write_read_device
-    or a
-    ; If the device didn't reply, do not mount it (of course)
-    jr nz, _eeprom_init_error
-    ; Check the data read from the disk. The first byte should be 'Z', the second (version) should be 1
-    ; FIXME: this check should be done by the file system?
-    ld a, (de)
-    cp 'Z'
-    jr nz, _eeprom_format_error
-    inc de
-    ld a, (de)
-    cp ZEALFS_VERSION
-    jr nz, _eeprom_format_error
-    ; The EEPROM is properly formatted, mount it as a disk
+    ; Mount the disk using ZealFS and let the filesystem validate its header.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or mount error
+    ; Alters:
+    ;       AF, BC, DE, HL and VFS work buffer
     ld a, I2C_EEPROM_DISK_LETTER
-    ; Put the file system in E (rawtable)
     ld e, FS_ZEALFS
-    ; Driver structure in HL
     ld hl, _eeprom_driver
-    jp zos_disks_mount
-_eeprom_init_error:
+    call zos_disks_mount
+    cp ERR_INVALID_FILESYSTEM
+    jr z, _eeprom_format_error
+    cp ERR_NOT_SUPPORTED
+    jr z, _eeprom_block_only
+    or a
+    ret z
+    push af
     ld hl, _error_message
     call zos_log_error
-    ld a, ERR_FAILURE
+    pop af
     ret
-_error_message: DEFM "EEPROM not connected\n", 0
+_error_message: DEFM "EEPROM mount failed\n", 0
 _eeprom_format_error:
     ld hl, _format_message
     call zos_log_warning
+_eeprom_block_only:
     ; Return success to allow programs to open it as a block device
     xor a
     ret

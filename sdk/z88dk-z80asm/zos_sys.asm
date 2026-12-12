@@ -93,6 +93,8 @@
 
     ; @brief Filesystems supported on Zeal 8-bit OS
     DEFC FS_RAWTABLE = 0
+    DEFC FS_ZEALFS   = 1
+    DEFC FS_FAT16    = 2
 
     ; @brief Kernel configuration structure size, in bytes.
     ; Its content would be represented like this in C:

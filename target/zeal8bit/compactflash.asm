@@ -9,12 +9,11 @@
     INCLUDE "vfs_h.asm"
     INCLUDE "disks_h.asm"
     INCLUDE "compactflash_h.asm"
-    INCLUDE "fs/fat16_h.asm"
     INCLUDE "log_h.asm"
 
     EXTERN byte_to_ascii
 
-    DEFC CF_DISK_LETTER = 'F'
+    DEFC CF_DISK_LETTER = 'C'
 
     SECTION KERNEL_DRV_TEXT
 cf_init:
@@ -54,15 +53,11 @@ cf_ready:
     ; If A is not zero, 8-bit mode is not supported
     jr nz, _cf_init_not_compatible
 
-    ; TODO: detect FS and load appropriate drivers
-    call zos_fs_fat16_mount
-    jr nz, _cf_init_failed_boot_sector
-
-    ; Put disk letter in A, file system in E (rawtable) and driver structure in HL
+    ; The disk layer detects the filesystem and sets the partition base.
     ld a, CF_DISK_LETTER
-    ld e, FS_FAT16
+    ld de, _cf_start_lba
     ld hl, _cf_driver
-    call zos_disks_mount
+    call zos_disks_mount_auto
     ; A has the status, return it if error
     or a
     ret nz
@@ -80,14 +75,8 @@ _cf_init_not_found:
     call zos_log_warning
     xor a
     ret
-_cf_init_failed_boot_sector:
-    ld hl, _failed_boot_sector_str
-    call zos_log_warning
-    ld a, ERR_INVALID_FILESYSTEM
-    ret
 _not_compatible: DEFM "CompactFlash: 8-bit mode unsupported\n", 0
 _not_found_str:  DEFM "No CompactFlash found\n", 0
-_failed_boot_sector_str:  DEFM "Failed to read FAT16 Boot Sector\n", 0
 
 
     ; Routine that waits for the CompactFlash to be ready and not busy.
@@ -162,6 +151,7 @@ cf_read:
     ; ld (_cf_sec_cnt), a
     ; Write to the Compact Flash the LBA address and the sector count
     call cf_prepare_address_and_count
+    ret nz
     ; Wait for the CF to be ready
     push bc
     ld b, 255
@@ -289,30 +279,42 @@ cf_process_sec_cnt:
     ;   [_cf_upper_addr] - Higher 16-bit of the offset/address
     ;   A  - Sector count
     ; Returns:
-    ;   None
+    ;   A - ERR_SUCCESS or ERR_INVALID_OFFSET outside the 28-bit LBA range
     ; Alters:
-    ;   A, HL
+    ;   AF, HL
 cf_prepare_address_and_count:
     push de
     ; Write the sector count
     out (CF_REG_SEC_CNT), a
-    ; Calculate the 24-bit LBA address
+    ; Calculate the 28-bit LBA address
     ld de, (_cf_upper_addr)
     ex de, hl
     ; 32-bit address in HLDE, we need to divide the whole address by 512 (sector size)
     srl h
     rr l
     rr d
-    ; Ignore E <=> / 256
-    ld a, d
+    ; HLD is the sector within the volume. Include the partition base.
+    ld a, (_cf_start_lba)
+    add a, d
     out (CF_REG_LBA_0), a
-    ld a, l
+    ld a, (_cf_start_lba + 1)
+    adc a, l
     out (CF_REG_LBA_8), a
-    ld a, h
+    ld a, (_cf_start_lba + 2)
+    adc a, h
     out (CF_REG_LBA_16), a
-    ; Address is always 0, upper are fixed to 0xE0 (drive = 0, lba = 1)
-    ld a, 0xe0
+    ld a, (_cf_start_lba + 3)
+    adc a, 0
+    cp 0x10
+    jr nc, @overflow
+    or 0xe0                 ; Drive 0, LBA mode
     out (CF_REG_LBA_24), a
+    xor a
+    pop de
+    ret
+@overflow:
+    ld a, ERR_INVALID_OFFSET
+    or a
     pop de
     ret
 
@@ -344,6 +346,7 @@ _cf_ignore_before: DEFS 2
     ; Total number of bytes to ignore after the read is performed (at most 511)
 _cf_ignore_after: DEFS 2
 _cf_upper_addr: DEFS 2
+_cf_start_lba: DEFS 4
 
     SECTION KERNEL_DRV_VECTORS
 _cf_driver:

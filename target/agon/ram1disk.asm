@@ -17,25 +17,19 @@
 
     SECTION KERNEL_DRV_TEXT
 ramdisk_init:
-    ; Before mounting the disk, make sure it is formatted. To do so, read the first two bytes.
-    ; No buffer - use direct ADL mode access
-    ld.lil  de,ramdisk_base
-    ; Check the data read from the disk. The first byte should be 'Z', the second (version) should be 1
-    ; FIXME: this check should be done by the file system?
-    ld.l a, (de)
-    cp 'Z'
-    jr nz, _ramdisk_init_error
-    inc.l de
-    ld.l a, (de)
-    dec a
-    jr nz, _ramdisk_init_error
-    ; The RAMdisk is properly formatted, mount it as a disk
+    ; Mount the disk using ZealFS and let the filesystem validate its header.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or mount error
+    ; Alters:
+    ;       AF, BC, DE, HL and VFS work buffer
     ld a, RAMDISK_LETTER
-    ; Put the file system in E (rawtable)
     ld e, FS_ZEALFS
-    ; Driver structure in HL
     ld hl, _ramdisk_driver
-    jp zos_disks_mount
+    call zos_disks_mount
+    cp ERR_INVALID_FILESYSTEM
+    ret nz
 _ramdisk_init_error:
     ld hl, _error_message
     call zos_log_error

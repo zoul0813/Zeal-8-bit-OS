@@ -5,6 +5,7 @@
         INCLUDE "osconfig.asm"
         INCLUDE "errors_h.asm"
         INCLUDE "disks_h.asm"
+        INCLUDE "drivers_h.asm"
         INCLUDE "utils_h.asm"
         INCLUDE "vfs_h.asm"
         INCLUDE "strutils_h.asm"
@@ -40,6 +41,48 @@ _zos_disks_init_opened_files:
         ret
     ENDIF
 
+    ; Read an exact byte range using the disk driver's offset convention.
+        ; Parameters:
+        ;       HL - Driver structure
+        ;       BC - Requested count
+        ;       DE - Destination
+        ;       (SP + 2) - Byte offset, low word first, removed by the caller
+        ; Returns:
+        ;       A - ERR_SUCCESS, driver error or ERR_FAILURE for a short read
+        ; Alters:
+        ;       AF, BC, DE, HL and destination
+    PUBLIC zos_disk_read_exact
+zos_disk_read_exact:
+    push ix
+    push iy
+    push bc
+    GET_DRIVER_READ()
+    push hl
+    pop iy
+    ld ix, 8
+    add ix, sp
+    ; The driver pops the high word, the low word and the return address.
+    ld hl, @done
+    push hl
+    ld hl, (ix + 0)
+    push hl
+    ld hl, (ix + 2)
+    push hl
+    ld a, DRIVER_OP_HAS_OFFSET
+    jp (iy)
+@done:
+    pop hl
+    pop iy
+    pop ix
+    or a
+    ret nz
+    sbc hl, bc
+    ret z
+    ld a, ERR_FAILURE
+    or a
+    ret
+;
+
         ; Mount a disk (driver) to the given letter
         ; Parameters:
         ;       A  - Letter to mount the disk on
@@ -47,10 +90,12 @@ _zos_disks_init_opened_files:
         ;       HL - Pointer to the driver structure. Guaranteed valid by the caller.
         ; Returns:
         ;       A - ERR_SUCCESS on success
-        ;           ERR_ALREADY_MOUNTED if the letter has already on disk mounted on
+        ;           ERR_INVALID_FILESYSTEM if the volume format does not match
+        ;           ERR_ALREADY_MOUNTED if the letter is in use
+        ;           Driver error if the volume could not be read
         ;           ERR_INVALID_PARAMETER if the pointer or the letter passed is wrong
         ; Alters:
-        ;       A
+        ;       AF, VFS work buffer and filesystem cache
         PUBLIC zos_disks_mount
 zos_disks_mount:
         push bc
@@ -74,6 +119,17 @@ zos_disks_mount:
         ld a, (hl)
         or a
         jr nz, _zos_disks_mount_already_mounted
+        ; Let the filesystem validate the volume before publishing the letter.
+        push hl
+        push bc
+        push de
+        ld a, c
+        call _zos_disks_mount_fs
+        pop de
+        pop bc
+        pop hl
+        or a
+        jr nz, _zos_disks_mount_ex_pop_ret
         ; Cell is empty, fill it with the new drive
         ld (hl), d
         dec hl
@@ -85,10 +141,10 @@ zos_disks_mount:
         ld (hl), c
 
     IF CONFIG_KERNEL_LOG_BOOT_MOUNTED_DISKS
-        ; If kernel is booting (ready = 0), print the mounted disk letter
+        ; If kernel is booting (ready = 0), print the drive letter and filesystem
         ld a, (boot_ready)
         or a
-        call z, _zos_disk_print_mounter_disk
+        call z, _zos_disk_print_mounted_disk
     ENDIF
 
         ; Optimization for ERR_SUCCESS
@@ -99,6 +155,23 @@ _zos_disks_mount_pop_ret:
         pop de
         pop bc
         ret
+        ; Ask the selected filesystem to mount the volume. Rawtable and
+        ; HostFS are mounted explicitly and require no volume probe.
+        ; Parameters:
+        ;       A  - Filesystem identifier
+        ;       DE - Disk driver
+        ; Returns:
+        ;       A - ERR_SUCCESS or filesystem mount error
+        ; Alters:
+        ;       AF, BC, DE, HL, VFS work buffer and filesystem cache
+_zos_disks_mount_fs:
+        cp FS_FAT16
+        jp z, zos_fs_fat16_mount
+        cp FS_ZEALFS
+        jp z, zos_fs_zealfs_mount
+        xor a
+        ret
+
 _zos_disks_mount_invalid_param:
         ld a, ERR_INVALID_PARAMETER
         jr _zos_disks_mount_pop_ret
@@ -108,14 +181,28 @@ _zos_disks_mount_already_mounted:
 
 
     IF CONFIG_KERNEL_LOG_BOOT_MOUNTED_DISKS
-        ; Print the name of the mounted disk on boot
+        ; Print the drive letter and the filesystem registered at boot.
         ; Parameters:
         ;   B - Disk index (0-25)
+        ;   C - Filesystem identifier
         ; Returns:
         ;   None
         ; Alters:
-        ;   A, BC, HL
-_zos_disk_print_mounter_disk:
+        ;   AF, BC, HL and VFS work buffer
+_zos_disk_print_mounted_disk:
+        push de
+        ; strformat takes its arguments from right to left.
+        ld a, c
+        cp FS_END
+        jr c, @lookup
+        ld a, FS_END
+@lookup:
+        add a
+        ld hl, _filesystem_names
+        ADD_HL_A()
+        ld e, (hl)
+        inc hl
+        ld d, (hl)
         push de
         ; Convert the index to an ASCII letter
         ld a, b
@@ -129,8 +216,24 @@ _zos_disk_print_mounter_disk:
         pop de
         ret
 _mounted_msg:
-        DEFM "Disk ", FORMAT_CHAR, " mounted\n", 0
-_mounted_msg_end:
+        DEFM "Disk ", FORMAT_CHAR, " mounted (", FORMAT_STRING, ")\n", 0
+
+        ; Keep the names in the same order as the filesystem IDs in vfs_h.asm.
+_filesystem_names:
+        DEFW _rawtable_name, _zealfs_name, _fat16_name
+    IF CONFIG_ENABLE_EMULATION_HOSTFS
+        DEFW _hostfs_name
+    ENDIF
+        ASSERT($ - _filesystem_names == FS_END * 2)
+        DEFW _unknown_name
+
+_rawtable_name: DEFM "Rawtable", 0
+_zealfs_name: DEFM "ZealFS", 0
+_fat16_name: DEFM "FAT16", 0
+    IF CONFIG_ENABLE_EMULATION_HOSTFS
+_hostfs_name: DEFM "HostFS", 0
+    ENDIF
+_unknown_name: DEFM "?", 0
     ENDIF
 
 

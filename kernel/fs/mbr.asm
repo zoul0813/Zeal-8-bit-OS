@@ -20,10 +20,23 @@
     ;   A, BC, DE, HL
     PUBLIC mbr_search_partition
 mbr_search_partition:
-    ; Check if the buffer describes an MBR
-    ; HL = HL + (512 - 2)
-    inc h
-    inc h
+    ld bc, 446
+    add hl, bc
+;
+
+    ; Search only the partition table and signature, without a sector buffer.
+        ; Parameters:
+        ;       HL - Last 66 bytes of sector zero
+        ;       E - Partition type to find
+        ; Returns:
+        ;       A - ERR_SUCCESS, ERR_NO_SUCH_ENTRY or ERR_INVALID_FILESYSTEM
+        ;       DEHL - Starting LBA on success
+        ; Alters:
+        ;       AF, BC, DE, HL
+    PUBLIC mbr_search_table
+mbr_search_table:
+    ld bc, 66
+    add hl, bc
     ; Last byte should be 0xAA
     dec hl
     ld a, 0xaa

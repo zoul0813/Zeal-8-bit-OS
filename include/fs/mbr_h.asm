@@ -16,3 +16,4 @@
     ; Alters:
     ;   A, BC, DE, HL
     EXTERN mbr_search_partition
+    EXTERN mbr_search_table

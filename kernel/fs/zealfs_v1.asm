@@ -92,6 +92,8 @@
 
     SECTION KERNEL_TEXT
 
+    INCLUDE "zealfs_mount.asm"
+
 zos_zealfs_init:
     ret
 
