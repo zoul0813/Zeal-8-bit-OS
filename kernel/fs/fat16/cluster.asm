@@ -24,15 +24,7 @@ find_cluster:
         ld de, other_chain
         push bc
         ld b, CHAIN_SIZE
-@swap:
-        ld a, (de)
-        ld c, (hl)
-        ld (hl), a
-        ld a, c
-        ld (de), a
-        inc hl
-        inc de
-        djnz @swap
+        call swap_cache
         pop bc
         ld hl, (fat16_file_first)
         ld de, (fat16_disk_first)

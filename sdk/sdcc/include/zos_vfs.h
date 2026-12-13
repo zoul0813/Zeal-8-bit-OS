@@ -117,8 +117,10 @@ typedef enum {
 } zos_fs_t;
 
 // Raw removable disk ioctls. All sector counts refer to 512-byte blocks.
-#define DISK_GET_INFO 0
-#define DISK_SYNC     1
+#define DISK_GET_INFO    0
+#define DISK_SYNC        1
+#define DISK_GET_MOUNTS  2
+#define DISK_UNMOUNT_ALL 3
 
 typedef struct {
     uint32_t start_lba;        // Mounted volume base, zero for a direct volume
@@ -129,6 +131,14 @@ typedef struct {
     char     letter;           // Zero while unmounted
     uint8_t  fs;               // Filesystem ID, valid only when letter is set
 } zos_disk_info_t;
+
+// DISK_GET_MOUNTS returns the configured or last base letter and each primary
+// slot letter (zero if absent). A direct volume occupies the first slot.
+// DISK_UNMOUNT_ALL requires the sole O_RDONLY handle and no busy volumes.
+typedef struct {
+    char first;
+    char letters[4];
+} zos_disk_mounts_t;
 
 /**
  * @note In the functions below, any pointer, buffer or structure address
@@ -347,19 +357,21 @@ zos_err_t rm(const char* path) CALL_CONV;
  * @param dev Driver's opened dev number that will act as a disk. The dev can be
  *            closed after mounting, this will not affect the mounted disk.
  * @param letter Letter to assign to the new disk (A-Z), not sensitive to case.
- * @param fs File system of the new disk to mount. FS_AUTO probes the card
- *           through its sole read-only raw handle, including MBR partitions.
+ * @param fs File system of the new disk to mount. FS_AUTO probes the disk
+ *           through its sole read-only raw handle. MBR slots use letter
+ *           through letter + 3. Query DISK_GET_MOUNTS for mounted slots.
  *
  * @returns ERR_SUCCESS on success, error code else.
  */
 zos_err_t mount(zos_dev_t dev, char letter, zos_fs_t fs) CALL_CONV;
 
 /**
- * @brief Unmount an idle removable disk before exclusive raw access.
+ * @brief Unmount one idle removable volume. Exclusive raw access requires
+ *        detaching all volumes on the disk. See DISK_UNMOUNT_ALL.
  * @param letter Drive letter without a colon.
  * @returns ERR_ALREADY_OPENED if current, default or busy, ERR_NOT_SUPPORTED
  *          for other devices, or a drive or sync error. ERR_SUCCESS detaches
- *          the disk until an explicit mount.
+ *          only the specified letter.
  */
 zos_err_t unmount(char letter) CALL_CONV;
 

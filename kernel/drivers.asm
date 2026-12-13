@@ -134,7 +134,21 @@ zos_driver_find_by_name:
         ; The name is of the form 'X:', return the driver of the disk
         ld a, (hl)  ; Get the letter of the disk
         ; B must not be altered, but C can be altered
+    IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT && (CONFIG_TARGET_ENABLE_COMPACTFLASH || CONFIG_TARGET_ENABLE_TFCARD)
+        EXTERN volume_physical
+        call zos_disks_get_driver_and_fs
+        or a
+        ret nz
+        ; A raw #X: alias must claim the physical device, never a logical
+        ; volume vector which exposes only filesystem read/write operations.
+        ex de, hl
+        call volume_physical
+        ex de, hl
+        xor a
+        ret
+    ELSE
         jp zos_disks_get_driver_and_fs
+    ENDIF
 _zos_driver_find_by_name_driver:
         ; Save HL as it must not be destroyed
         push hl

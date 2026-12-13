@@ -19,7 +19,7 @@ endif()
 list(APPEND KERNEL_SRCS fs/rawtable.asm)
 
 if(CONFIG_TARGET_ENABLE_COMPACTFLASH OR CONFIG_TARGET_ENABLE_TFCARD)
-    list(APPEND KERNEL_SRCS fs/detect.asm)
+    list(APPEND KERNEL_SRCS fs/detect.asm fs/volume.asm)
 endif()
 
 if(CONFIG_KERNEL_ENABLE_MBR_SUPPORT)

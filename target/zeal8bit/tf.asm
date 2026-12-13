@@ -40,7 +40,6 @@
   IF CONFIG_KERNEL_RAW_DISKS
     INCLUDE "rawdisk_h.asm"
     EXTERN raw_open
-    EXTERN raw_close
     EXTERN raw_read
     EXTERN raw_write
     EXTERN raw_seek
@@ -67,15 +66,28 @@ tf_init:
     ; Invalidate the cache before probing sector zero.
     ld a, 0xff
     ld (cache_block_addr + 3), a
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    EXTERN tf_volumes
+    ld de, tf_volumes
+  ENDIF
     ld a, TF_DISK_LETTER
     ld hl, _tf_driver
-    ld de, _tf_start_lba
   IF CONFIG_KERNEL_RAW_DISKS
+    ld (tf_raw + raw_first_t), a
     ld (tf_raw + raw_driver_t), hl
+    ld bc, tf_capacity
+    ld (tf_raw + raw_capacity_t), bc
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    ld (tf_raw + raw_vectors_t), de
+  ENDIF
     call zos_disks_mount_auto
-    ; An initialized blank card remains available for formatting.
+    ; Keep the raw driver available for a blank disk or a letter
+    ; conflict. A caller can retry FS_AUTO with a different base.
+    cp ERR_ALREADY_MOUNTED
+    jr z, @ready
     cp ERR_INVALID_FILESYSTEM
     ret nz
+@ready:
     xor a
     ret
   ELSE
@@ -734,58 +746,24 @@ tf_card_write_block:
     ;       AF, BC, DE, HL and raw cursor
 tf_open:
   IF CONFIG_KERNEL_RAW_DISKS
-    ld de, tf_capacity
     ld hl, tf_raw
     jp raw_open
   ENDIF
 
-    ; Release the raw cursor and synchronize writes.
+    ; Filesystem closes leave the raw descriptor owned by the VFS.
     ; Parameters:
     ;       None
     ; Returns:
-    ;       A - ERR_SUCCESS or sync error
+    ;       A - ERR_SUCCESS
     ; Alters:
-    ;       AF, BC, DE, HL and device state
+    ;       AF
 tf_close:
-  IF CONFIG_KERNEL_RAW_DISKS
-    ld hl, tf_raw
-    jp raw_close
-  ENDIF
 tf_deinit:
     ; Nothing special to do in this case, return success
     xor a
     ret
 
 
-
-    ; Get the sector out of a 32-bit address.
-    ; WARNING: Made the assumption that sectors are 512 bytes big!
-    ; Parameters:
-    ;   DEHL - 32-bit address to get the block from
-    ; Returns:
-    ;   DEHL - 32-bit block address, accounting for the LBA start!
-    ; Alters:
-    ;   DE, HL
-tf_get_sector:
-    ; Calculate the block to read (DEHL / 512) and store it in `_tf_block`
-    srl d
-    rr  e
-    rr  h
-    ; DEH contains the block to read, put it in DEHL
-    ld l, h
-    ld h, e
-    ld e, d
-    ld d, 0
-    ; Add _tf_start_lba to DEHL
-    push bc
-    ld bc, (_tf_start_lba)
-    add hl, bc
-    ld bc, (_tf_start_lba + 2)
-    ex de, hl
-    adc hl, bc
-    ex de, hl
-    pop bc
-    ret
 
     ; Get the remaining sector size from a physical address
     ; Parameters:
@@ -893,7 +871,7 @@ tf_read_not_aligned:
     push hl
     ld (_tf_offset_low), hl
     ; Get the sector address in DEHL
-    call tf_get_sector
+    call zos_disk_sector
     ; The size of the data to read is the minimum between given size and the remaining size
     ; on the current sector. Calculate the remaining part of the sector.
     ex (sp), hl
@@ -971,7 +949,7 @@ tf_read_address_aligned:
     ; Jump here if the address to read is aligned on a sector size (512)
     ; The size to read is in both `_tf_size` and BC
     ; The physical address to read is in DEHL, calculate the block address
-    call tf_get_sector
+    call zos_disk_sector
     ; Make the user buffer the destination now
     push hl
     ld hl, (_tf_buffer)
@@ -1094,7 +1072,7 @@ tf_write:
     push hl
     ld (_tf_offset_low), hl
     ; Get the sector address in DEHL
-    call tf_get_sector
+    call zos_disk_sector
     ; The size of the data to read is the minimum between given size and the remaining size
     ; on the current sector. Calculate the remaining part of the sector.
     ex (sp), hl
@@ -1166,7 +1144,7 @@ tf_write:
     ; Jump here if the given address to write is aligned on a sector size (512)
     ; The size is in BC
     ; The physical address to read is in DEHL, calculate the block address
-    call tf_get_sector
+    call zos_disk_sector
     ; Parameters:
     ; DEHL - Block address
     ; BC - Bytes to read
@@ -1485,10 +1463,7 @@ _tf_buffer: DEFS 2
 _tf_total_size: DEFS 2
 _tf_block: DEFS 3
   IF CONFIG_KERNEL_RAW_DISKS
-_tf_start_lba:
 tf_raw: DEFS raw_end_t
-  ELSE
-_tf_start_lba: DEFS 4
   ENDIF
 
     ; Parameters related to block read

@@ -92,6 +92,11 @@
     .equ FS_AUTO, 255
     .equ DISK_GET_INFO, 0
     .equ DISK_SYNC, 1
+    .equ DISK_GET_MOUNTS, 2
+    .equ DISK_UNMOUNT_ALL, 3
+    .equ DISK_MOUNTS_SIZE, 5
+    .equ DISK_MOUNTS_FIRST, 0
+    .equ DISK_MOUNTS_LETTERS, 1
     .equ DISK_INFO_SIZE, 20
     .equ DISK_INFO_START_LBA, 0
     .equ DISK_INFO_PARTITION_SECTORS, 4

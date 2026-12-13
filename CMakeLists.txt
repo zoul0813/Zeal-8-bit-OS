@@ -57,6 +57,11 @@ target_sources(${OS_TARGET} PUBLIC ${linkerscript} ${kernel_srcs} ${target_srcs}
 set_source_files_properties(${linkerscript} ${kernel_srcs} ${target_srcs}
                             OBJECT_DEPENDS ${CONFIG_ASM})
 
+set_property(SOURCE kernel/fs/detect.asm kernel/fs/mbr.asm kernel/fs/volume.asm target/zeal8bit/rawdisk.asm APPEND PROPERTY
+             OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/include/fs/volume_h.asm")
+set_property(SOURCE kernel/fs/mbr.asm target/zeal8bit/rawdisk.asm target/zeal8bit/compactflash.asm
+             target/zeal8bit/tf.asm APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/include/rawdisk_h.asm")
+
 set_property(SOURCE kernel/fs/zealfs_v1.asm kernel/fs/zealfs_v2.asm APPEND PROPERTY
              OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/kernel/fs/zealfs_mount.asm")
 

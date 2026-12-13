@@ -13,7 +13,6 @@ link_address:       DEFS 4
 link_value:         DEFS 2
 old_link:           DEFS 2
 new_cluster:        DEFS 2
-next_free:          DEFS 2
 
         SECTION KERNEL_FS_TEXT
 

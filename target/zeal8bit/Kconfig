@@ -46,7 +46,8 @@ menu "Zeal 8-bit Computer configuration"
         depends on KERNEL_ENABLE_ZEALFS_SUPPORT || KERNEL_ENABLE_FAT16_SUPPORT
         help
             Import the TF card driver in the kernel compilation. If this option is enabled, the TF card will be seen
-            as a disk by the kernel. The disk layer detects ZealFS or FAT16 and mounts the card on T:.
+            as a disk by the kernel. The disk layer detects ZealFS or FAT16 and mounts the disk on T:.
+            With MBR support, primary partitions use T: through W: in slot order.
 
     config TARGET_ENABLE_COMPACTFLASH
         bool
@@ -55,8 +56,9 @@ menu "Zeal 8-bit Computer configuration"
         default y
         help
             Import the CompactFlash driver in the kernel compilation. If this option is enabled, the CompactFlash will be seen
-            as a disk by the kernel. The address and and the initialization timeout can be configured.
+            as a disk by the kernel. The address and the initialization timeout can be configured.
             The disk layer detects ZealFS or FAT16 and mounts the CompactFlash on C:.
+            With MBR support, primary partitions use C: through F: in slot order.
 
     menu "CompactFlash driver configuration"
         depends on TARGET_ENABLE_COMPACTFLASH

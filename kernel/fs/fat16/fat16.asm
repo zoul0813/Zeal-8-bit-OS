@@ -5,7 +5,7 @@
         ; FAT16 filesystem for the ZOS disk layer. Assemble the modules together
         ; so only the zos_fat16_* entry points are visible outside this file.
         ; Offsets passed to the driver are relative to the mounted volume.
-        ; The device driver applies the partition offset set during detection.
+        ; The disk layer adds the partition start after converting to sectors.
         INCLUDE "osconfig.asm"
         INCLUDE "errors_h.asm"
         INCLUDE "disks_h.asm"
@@ -28,20 +28,41 @@
         SECTION KERNEL_FS_TEXT
 
     IF CONFIG_KERNEL_RAW_DISKS
-        ; Force the next filesystem call to reload geometry and reset both
-        ; chain walks and the cached block, even for the same driver.
+        ; Discard both cached volumes before the next filesystem call.
         ; Parameters:
         ;       None
         ; Returns:
         ;       None
         ; Alters:
-        ;       HL and selected volume
+        ;       HL and both volume keys
         PUBLIC zos_fat16_invalidate
 zos_fat16_invalidate:
         ld hl, 0
         ld (fat16_disk_driver), hl
+        ld (other_volume), hl
         ret
     ENDIF
+
+        ; Exchange two cached volumes or chain walks.
+        ; Parameters:
+        ;       HL, DE - Cache entries
+        ;       B - Entry size in bytes, nonzero
+        ; Returns:
+        ;       None
+        ; Alters:
+        ;       AF, BC, DE, HL and both entries
+swap_cache:
+@swap:
+        ld a, (de)
+        ld c, (hl)
+        ld (hl), a
+        ld a, c
+        ld (de), a
+        inc hl
+        inc de
+        djnz @swap
+        ret
+;
 
         ; Select the disk associated with the current VFS request.
         ; Parameters:
@@ -54,7 +75,21 @@ select_disk:
         ld hl, (fat16_disk_driver)
         or a
         sbc hl, de
-        jr nz, zos_fat16_mount
+        ld a, ERR_SUCCESS
+        ret z
+        push de
+        ld hl, fat16_disk_driver
+        ld de, other_volume
+        ld b, VOLUME_CACHE_SIZE
+        call swap_cache
+        pop de
+        ; Only one sector buffer is shared across all volumes.
+        ld hl, block_address
+        set 0, (hl)
+        ld hl, (fat16_disk_driver)
+        or a
+        sbc hl, de
+        jr nz, load_geometry
         xor a
         ret
 ;
@@ -70,6 +105,17 @@ select_disk:
         ;       AF, BC, DE, HL and cached volume
         PUBLIC zos_fat16_mount
 zos_fat16_mount:
+        ld hl, 0
+        ld (other_volume), hl
+
+        ; Load the requested driver on a cache miss or explicit mount.
+        ; Parameters:
+        ;       DE - Disk driver
+        ; Returns:
+        ;       A - ERR_SUCCESS, ERR_INVALID_FILESYSTEM or disk error
+        ; Alters:
+        ;       AF, BC, DE, HL, volume geometry and sector buffer
+load_geometry:
         ld (fat16_disk_driver), de
         call read_volume
         ret z

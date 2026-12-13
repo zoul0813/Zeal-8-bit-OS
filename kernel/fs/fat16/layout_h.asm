@@ -54,7 +54,11 @@
         ASSERT(12 + FILENAME_LEN + EXTENSION_LEN + DIRECTORYENTRY_SIZE <= VFS_WORK_BUFFER_SIZE)
 
         SECTION KERNEL_BSS
-        ; Geometry of the selected volume. A drive change reloads the BPB.
+fat16_disk_link:             DEFS 2
+record_address:              DEFS 4
+
+        ; Keep geometry, allocation hint and both walks together. A copy
+        ; between two volumes alternates between these two cache entries.
 fat16_disk_driver:           DEFS 2
 fat16_disk_fats:             DEFS 1
 fat16_disk_fatAddress:       DEFS 4
@@ -66,8 +70,7 @@ fat16_disk_blocksPerCluster: DEFS 2
 cluster_shift:               DEFS 1
 cluster_mask:                DEFS 2
 fat16_disk_maxCluster:       DEFS 2
-fat16_disk_link:             DEFS 2
-record_address:              DEFS 4
+next_free:                   DEFS 2
 
         ; The active and previous walks are keyed by their starting cluster.
         ; A zero key invalidates a walk. Keep the five fields contiguous.
@@ -78,3 +81,6 @@ fat16_disk_fast:             DEFS 2
 fat16_disk_cycle:            DEFS 2
         DEFC CHAIN_SIZE = 10
 other_chain:                 DEFS CHAIN_SIZE
+        DEFC VOLUME_CACHE_SIZE = $ - fat16_disk_driver
+        ASSERT(VOLUME_CACHE_SIZE < 256)
+other_volume:                DEFS VOLUME_CACHE_SIZE

@@ -8,8 +8,10 @@
         INCLUDE "disks_h.asm"
         INCLUDE "rawdisk_h.asm"
     IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
-        INCLUDE "fs/mbr_h.asm"
+        INCLUDE "fs/volume_h.asm"
     ENDIF
+        EXTERN zos_disks_check_detach
+        EXTERN zos_disks_clear
         EXTERN _disk_file_slot
         EXTERN _stack_entries
         EXTERN zos_check_buffer_size
@@ -93,10 +95,10 @@ raw_check_owner:
         xor a
         ret
 
-        ; Remember only a successfully published volume. The MBR probe's
-        ; temporary length is cleared as soon as the mount returns.
+        ; Publish one slot and retain the first mounted volume for older
+        ; DISK_GET_INFO clients. A whole device uses slot zero internally.
         ; Parameters:
-        ;       DE - Driver, B - Drive index, C - Filesystem
+        ;       DE - Volume driver, B - Drive index, C - Filesystem
         ; Returns:
         ;       None
         ; Alters:
@@ -104,24 +106,67 @@ raw_check_owner:
         PUBLIC raw_mounted
 raw_mounted:
         push hl
+        push ix
+        push bc
+        push de
         ld hl, de
+    IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+        call volume_physical
+    ENDIF
         call raw_find
         jr nz, @done
-        push ix
         push hl
         pop ix
         ld a, b
         add a, 'A'
-        ld (ix + raw_letter_t), a
-        ld (ix + raw_fs_t), c
+        ld b, a
+        ld hl, de
     IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
-        ld hl, (mbr_partition_blocks)
-        ld (ix + raw_length_t), hl
-        ld hl, (mbr_partition_blocks + 2)
-        ld (ix + raw_length_t + 2), hl
+        call volume_physical
+        jr c, @partition
     ENDIF
-        pop ix
+        ld (ix + raw_first_t), b
+        ld (ix + raw_letters_t), b
+        jr @save
+    IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+@partition:
+        ex de, hl
+        ld e, (hl)
+        inc hl
+        ld d, (hl)
+        inc hl
+        ld a, b
+        sub (hl)
+        ld (ix + raw_first_t), a
+        ld a, (hl)
+        ld hl, raw_letters_t
+        push de
+        push ix
+        pop de
+        add hl, de
+        pop de
+        ADD_HL_A()
+        ld (hl), b
+        ld a, (ix + raw_letter_t)
+        or a
+        jr nz, @done
+        push bc
+        ex de, hl
+        inc hl
+        inc hl
+        push ix
+        pop de
+        ld bc, 8
+        ldir
+        pop bc
+    ENDIF
+@save:
+        ld (ix + raw_letter_t), b
+        ld (ix + raw_fs_t), c
 @done:
+        pop de
+        pop bc
+        pop ix
         pop hl
         ret
 
@@ -167,9 +212,16 @@ raw_mount:
         ld a, d
         jp zos_disks_mount
 @auto:
+        ; Reject an occupied base before probing any following letters.
         ld a, d
-        push ix
+        push de
+        call zos_disks_get_driver_and_fs
         pop de
+        or a
+        ld a, ERR_ALREADY_MOUNTED
+        ret z
+        ld a, d
+        ld de, (ix + raw_vectors_t)
         jp zos_disks_mount_auto
 
         ; Flush and detach only after every open file and directory is gone.
@@ -182,6 +234,9 @@ raw_mount:
         PUBLIC raw_detach
 raw_detach:
         ld hl, de
+    IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+        call volume_physical
+    ENDIF
         call raw_find
         ld a, ERR_NOT_SUPPORTED
         ret nz
@@ -194,7 +249,53 @@ raw_detach:
 @detach:
         ld a, (ix + raw_mode_t)
         or a
-        jr nz, @busy
+        ld a, ERR_ALREADY_OPENED
+        ret nz
+        push bc
+        call raw_check_files
+        or a
+        call z, raw_sync
+        pop bc
+        or a
+        ret nz
+        ld a, b
+        sub (ix + raw_first_t)
+        ld hl, raw_letters_t
+        push ix
+        pop de
+        add hl, de
+        ADD_HL_A()
+        ld (hl), 0
+        call raw_clear_info
+        ld b, 4
+        ld hl, raw_letters_t
+        push ix
+        pop de
+        add hl, de
+@remaining:
+        ld a, (hl)
+        or a
+        jr nz, @publish
+        inc hl
+        djnz @remaining
+        jp raw_invalidate
+@publish:
+        push af
+        call zos_disks_get_driver_and_fs
+        pop af
+        sub 'A'
+        ld b, a
+        call raw_mounted
+        jp raw_invalidate
+
+        ; Check every file and directory referencing a logical volume.
+        ; Parameters:
+        ;       DE - Volume driver
+        ; Returns:
+        ;       A - ERR_SUCCESS or ERR_ALREADY_OPENED
+        ; Alters:
+        ;       AF, BC, HL
+raw_check_files:
         ld hl, _disk_file_slot
         ld b, CONFIG_KERNEL_MAX_OPENED_FILES
 @slot:
@@ -218,19 +319,83 @@ raw_detach:
         add hl, de
         pop de
         djnz @slot
-        call raw_sync
-        or a
-        ret nz
+        xor a
+        ret
+@busy:
+        ld a, ERR_ALREADY_OPENED
+        ret
+
+        ; Clear the legacy summary before publishing the next mounted slot.
+        ; Parameters:
+        ;       IX - Physical device state
+        ; Returns:
+        ;       None
+        ; Alters:
+        ;       AF, HL and device state
+raw_clear_info:
         ld hl, 0
         ld (ix + raw_base_t), hl
         ld (ix + raw_base_t + 2), hl
         ld (ix + raw_length_t), hl
         ld (ix + raw_length_t + 2), hl
-        ld (ix + raw_letter_t), a
-        ld (ix + raw_fs_t), a
+        ld (ix + raw_letter_t), l
+        ld (ix + raw_fs_t), l
+        ret
+
+        ; Under the sole read-only control handle, validate all siblings
+        ; before clearing any letter. A busy volume leaves the group intact.
+        ; Parameters:
+        ;       IX - Physical device state
+        ; Returns:
+        ;       A - Status
+        ; Alters:
+        ;       AF, BC, DE, HL, mount tables and caches
+raw_detach_all:
+        ld a, (ix + raw_mode_t)
+        cp O_RDONLY + 1
+        ld a, ERR_BAD_MODE
+        ret nz
+        ld b, 4
+        call @letters
+@check:
+        ld a, (hl)
+        or a
+        jr z, @next
+        push bc
+        push hl
+        call zos_disks_check_detach
+        or a
+        call z, raw_check_files
+        pop hl
+        pop bc
+        or a
+        ret nz
+@next:
+        inc hl
+        djnz @check
+        call raw_sync
+        or a
+        ret nz
+        ld b, 4
+        call @letters
+@clear:
+        ld a, (hl)
+        or a
+        jr z, @skip
+        ld (hl), 0
+        push hl
+        call zos_disks_clear
+        pop hl
+@skip:
+        inc hl
+        djnz @clear
+        call raw_clear_info
         jp raw_invalidate
-@busy:
-        ld a, ERR_ALREADY_OPENED
+@letters:
+        ld hl, raw_letters_t
+        push ix
+        pop de
+        add hl, de
         ret
 
         ; Discard cached FAT16 geometry and TF sector data at a media boundary.
@@ -250,10 +415,9 @@ raw_invalidate:
         xor a
         ret
 
-        ; Claim one physical cursor. The card driver supplies its capacity
-        ; in sectors before handing control to this routine.
+        ; Claim one physical cursor and refresh the physical sector count.
         ; Parameters:
-        ;       HL - Device state, A - Open flags, DE - Capacity routine
+        ;       HL - Device state, A - Open flags
         ; Returns:
         ;       A - ERR_SUCCESS, ERR_BAD_MODE, ERR_ALREADY_OPENED or ERR_ALREADY_MOUNTED
         ; Alters:
@@ -287,7 +451,7 @@ raw_open:
 @claim:
         ; Check the media only after rejecting competing or invalid opens.
         push bc
-        ex de, hl
+        ld hl, (ix + raw_capacity_t)
         CALL_HL()
         pop bc
         or a
@@ -447,8 +611,7 @@ raw_write:
         ld a, 1
 
         ; Limit reads at EOF and reject out-of-range writes in full.
-        ; Temporarily remove the partition bias while the disk layer calls
-        ; the driver's existing explicit-offset transfer routine.
+        ; The physical driver always sees zero origin for raw transfers.
         ; Parameters:
         ;       A - Zero for read, one for write, other inputs as above
         ; Returns:
@@ -511,13 +674,6 @@ raw_transfer:
         or c
         ret z
         ld a, h
-        ld hl, (ix + raw_base_t + 2)
-        push hl
-        ld hl, (ix + raw_base_t)
-        push hl
-        ld hl, 0
-        ld (ix + raw_base_t), hl
-        ld (ix + raw_base_t + 2), hl
         ld hl, (ix + raw_cursor_t + 2)
         push hl
         ld hl, (ix + raw_cursor_t)
@@ -532,10 +688,6 @@ raw_transfer:
 @restore:
         pop hl
         pop hl
-        pop hl
-        ld (ix + raw_base_t), hl
-        pop hl
-        ld (ix + raw_base_t + 2), hl
         or a
         ret nz
         ld hl, (ix + raw_cursor_t)
@@ -547,24 +699,32 @@ raw_transfer:
         ld (ix + raw_cursor_t + 2), hl
         ret
 
-        ; Query disk geometry or finish pending device writes.
+        ; Query geometry or mounts, synchronize or detach all volumes.
         ; Parameters:
-        ;       HL - Device state, C - Command, DE - User result buffer for GET_INFO
+        ;       HL - Device state, C - Command, DE - Result buffer for GET_INFO or GET_MOUNTS
         ; Returns:
         ;       A - ERR_SUCCESS, ERR_INVALID_PARAMETER or device error
         ; Alters:
-        ;       AF, BC, DE, HL and result buffer
+        ;       AF, BC, DE, HL, result buffer, mount tables and caches
         PUBLIC raw_ioctl
 raw_ioctl:
         ld a, c
         cp DISK_SYNC
         jr z, @sync
+        cp DISK_UNMOUNT_ALL
+        jr z, @detach
+        ld bc, DISK_INFO_SIZE
         or a
+        jr z, @copy
+        cp DISK_GET_MOUNTS
         jr nz, @invalid
+        ld bc, raw_first_t
+        add hl, bc
+        ld bc, 5
+@copy:
         ld a, d
         cp 0x40
         jr c, @invalid
-        ld bc, DISK_INFO_SIZE
         call zos_check_buffer_size
         or a
         ret nz
@@ -576,6 +736,13 @@ raw_ioctl:
         ret
 @invalid:
         ld a, ERR_INVALID_PARAMETER
+        ret
+@detach:
+        push ix
+        push hl
+        pop ix
+        call raw_detach_all
+        pop ix
         ret
 @sync:
         push ix

@@ -21,6 +21,7 @@
 
     IF CONFIG_KERNEL_RAW_DISKS
         EXTERN raw_find
+        EXTERN raw_close
         EXTERN raw_check_owner
         EXTERN raw_mount
         EXTERN zos_disks_unmount
@@ -441,6 +442,15 @@ zos_vfs_close:
         push de
         push bc
         jr z, _zos_vfs_close_isfile
+    IF CONFIG_KERNEL_RAW_DISKS
+        ; Only a raw descriptor owns the physical cursor. ZealFS also
+        ; calls the driver close vector when closing an ordinary file.
+        call raw_find
+        jr nz, @driver
+        call raw_close
+        jr _zos_vfs_close_clean_entry
+@driver:
+    ENDIF
         ; Retrieve driver (HL) close function address, in HL.
         GET_DRIVER_CLOSE()
         ; HL now contains the address of driver's close function. Call it

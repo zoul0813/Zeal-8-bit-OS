@@ -18,7 +18,6 @@
   IF CONFIG_KERNEL_RAW_DISKS
     INCLUDE "rawdisk_h.asm"
     EXTERN raw_open
-    EXTERN raw_close
     EXTERN raw_read
     EXTERN raw_write
     EXTERN raw_seek
@@ -65,16 +64,29 @@ cf_ready:
     ; If A is not zero, 8-bit mode is not supported
     jr nz, _cf_init_not_compatible
 
-    ; The disk layer detects the filesystem and sets the partition base.
+    ; Register the physical device and its first drive letter.
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    EXTERN cf_volumes
+    ld de, cf_volumes
+  ENDIF
     ld a, CF_DISK_LETTER
-    ld de, _cf_start_lba
     ld hl, _cf_driver
   IF CONFIG_KERNEL_RAW_DISKS
+    ld (cf_raw + raw_first_t), a
     ld (cf_raw + raw_driver_t), hl
+    ld bc, cf_capacity
+    ld (cf_raw + raw_capacity_t), bc
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    ld (cf_raw + raw_vectors_t), de
+  ENDIF
     call zos_disks_mount_auto
-    ; An initialized blank card remains available for formatting.
+    ; Keep the raw driver available for a blank disk or a letter
+    ; conflict. A caller can retry FS_AUTO with a different base.
+    cp ERR_ALREADY_MOUNTED
+    jr z, @ready
     cp ERR_INVALID_FILESYSTEM
     ret nz
+@ready:
     xor a
     ret
   ELSE
@@ -135,23 +147,18 @@ _cf_timeout:
     ;       AF, BC, DE, HL and raw cursor
 cf_open:
   IF CONFIG_KERNEL_RAW_DISKS
-    ld de, cf_capacity
     ld hl, cf_raw
     jp raw_open
   ENDIF
 
-    ; Release the raw cursor and synchronize writes.
+    ; Filesystem closes leave the raw descriptor owned by the VFS.
     ; Parameters:
     ;       None
     ; Returns:
-    ;       A - ERR_SUCCESS or sync error
+    ;       A - ERR_SUCCESS
     ; Alters:
-    ;       AF, BC, DE, HL and device state
+    ;       AF
 cf_close:
-  IF CONFIG_KERNEL_RAW_DISKS
-    ld hl, cf_raw
-    jp raw_close
-  ENDIF
 cf_deinit:
     ; Nothing special to do in this case, return success
     ld a, ERR_SUCCESS
@@ -325,26 +332,16 @@ cf_prepare_address_and_count:
     push de
     ; Write the sector count
     out (CF_REG_SEC_CNT), a
-    ; Calculate the 28-bit LBA address
+    ; Translate the request before packing the physical 28-bit ATA LBA.
     ld de, (_cf_upper_addr)
-    ex de, hl
-    ; 32-bit address in HLDE, we need to divide the whole address by 512 (sector size)
-    srl h
-    rr l
-    rr d
-    ; HLD is the sector within the volume. Include the partition base.
-    ld a, (_cf_start_lba)
-    add a, d
+    call zos_disk_sector
+    ld a, l
     out (CF_REG_LBA_0), a
-    ld a, (_cf_start_lba + 1)
-    adc a, l
+    ld a, h
     out (CF_REG_LBA_8), a
-    ld a, (_cf_start_lba + 2)
-    adc a, h
+    ld a, e
     out (CF_REG_LBA_16), a
-    ld a, (_cf_start_lba + 3)
-    adc a, 0
-    jr c, @overflow
+    ld a, d
     cp 0x10
     jr nc, @overflow
     or 0xe0                 ; Drive 0, LBA mode
@@ -715,10 +712,7 @@ _cf_ignore_before: DEFS 2
 _cf_ignore_after: DEFS 2
 _cf_upper_addr: DEFS 2
   IF CONFIG_KERNEL_RAW_DISKS
-_cf_start_lba:
 cf_raw: DEFS raw_end_t
-  ELSE
-_cf_start_lba: DEFS 4
   ENDIF
 
     SECTION KERNEL_DRV_VECTORS

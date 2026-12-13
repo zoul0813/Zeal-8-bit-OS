@@ -4,8 +4,10 @@
 
     INCLUDE "osconfig.asm"
     INCLUDE "errors_h.asm"
+    INCLUDE "strutils_h.asm"
     INCLUDE "disks_h.asm"
     INCLUDE "fs/mbr_h.asm"
+    INCLUDE "fs/volume_h.asm"
 
     SECTION KERNEL_FS_TEXT
 
@@ -14,11 +16,11 @@
         ; Parameters:
         ;       A - Drive letter assigned by the device
         ;       HL - Disk driver
-        ;       DE - Address of the driver's four-byte starting LBA
+        ;       DE - First logical volume vector when MBR support is enabled
         ; Returns:
         ;       A - ERR_SUCCESS, ERR_INVALID_FILESYSTEM, driver or mount error
         ; Alters:
-        ;       AF, BC, DE, HL, starting LBA, VFS scratch and disk cache
+        ;       AF, BC, DE, HL, volume records, VFS scratch and disk cache
     PUBLIC zos_disks_mount_auto
 zos_disks_mount_auto:
     push ix
@@ -27,9 +29,11 @@ zos_disks_mount_auto:
     pop ix
     push de
     pop iy
-    ld hl, 0
-    ld (iy + 0), hl
-    ld (iy + 2), hl
+    call to_upper
+    jr nc, @valid
+    ld a, ERR_INVALID_PARAMETER
+    jr @done
+@valid:
     push af
     call mount_volume
     pop bc
@@ -39,8 +43,8 @@ zos_disks_mount_auto:
     jr nz, @done
     ld a, b
     call mount_partition
-@done:
   ENDIF
+@done:
     pop iy
     pop ix
     or a
@@ -80,124 +84,135 @@ mount_volume:
 ;
 
   IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
-    ; Prefer the existing ZealFS partition, then the standard FAT16 types.
-    ; The type only selects a candidate. Validate the volume before mounting.
+    SECTION KERNEL_BSS
+partition_device: DEFS 2
+    SECTION KERNEL_FS_TEXT
+
+    ; Probe all four primary slots in disk order. Unsupported filesystems,
+    ; missing slots and failed probes leave holes in the drive-letter range.
         ; Parameters:
-        ;       A - Drive letter
-        ;       IX - Disk driver
-        ;       IY - Address of the driver's starting LBA
+        ;       A - First drive letter, IX - Physical driver, IY - First vector
         ; Returns:
-        ;       A - ERR_SUCCESS, ERR_INVALID_FILESYSTEM, driver or mount error
+        ;       A - Success if any mounted, otherwise probe error
         ; Alters:
-        ;       AF, BC, DE, HL, starting LBA, VFS scratch and disk cache
+        ;       AF, BC, DE, HL, IX, IY, table, volume records and disk caches
 mount_partition:
-    ; Keep the table on the stack. Each filesystem uses _vfs_work_buffer
-    ; to validate its volume, which would overwrite the remaining entries.
-    ld hl, -66
-    add hl, sp
-    ld sp, hl
-    ex de, hl
+    ld (partition_device), ix
     push af
-    ld hl, 0
-    push hl
-    ld hl, 446
-    push hl
-    ld bc, 66
+    call mbr_read_table
+    pop bc
+    or a
+    ret nz
+    ; Resolve overlaps before filtering unsupported entries. Check
+    ; every requested letter before publishing the first partition.
+    ld ix, partition_table
+    push bc
+    ld c, VOLUME_COUNT
+@preflight:
+    ld a, (ix + 4)
+  IF CONFIG_KERNEL_ENABLE_ZEALFS_SUPPORT
+    cp 0x5a
+    jr z, @candidate
+  ENDIF
+  IF CONFIG_KERNEL_ENABLE_FAT16_SUPPORT
+    cp 4
+    jr z, @candidate
+    cp 6
+    jr z, @candidate
+    cp 14
+    jr z, @candidate
+  ENDIF
+    jr @advance
+@candidate:
+    push bc
+    call mbr_check_overlap
+    pop bc
+    jr c, @advance
+    ld a, b
+    cp 'Z' + 1
+    ld a, ERR_INVALID_PARAMETER
+    jp nc, @conflict
+    ld a, b
+    push bc
+    call zos_disks_get_driver_and_fs
+    pop bc
+    or a
+    ld a, ERR_ALREADY_MOUNTED
+    jp z, @conflict
+    ; Byte 5 is unused CHS data. Mark this slot for probing.
+    ld (ix + 5), 1
+    jr @step
+@advance:
+    ld (ix + 5), 0
+@step:
+    inc b
+    ld de, 16
+    add ix, de
+    dec c
+    jr nz, @preflight
+    pop bc
+    ld c, ERR_INVALID_FILESYSTEM
+    ld ix, partition_table
+@slot:
+    ld a, (ix + 5)
+    or a
+    jr z, @next
+    push bc
+    ld de, (iy + 0)
+    ld hl, (partition_device)
+    ex de, hl
+    ld (hl), e
+    inc hl
+    ld (hl), d
+    inc hl
+    ex de, hl
     push ix
     pop hl
-    call zos_disk_read_exact
-    pop hl
-    pop hl
-    pop bc                          ; B = drive letter
-    or a
-    jr nz, @done
-    ld hl, partition_types
-@next:
-    ld e, (hl)
-    ld a, e
-    or a
-    jr z, @invalid
-    push hl
-    push bc
-    ld hl, 4                        ; Skip the saved registers
-    add hl, sp
-    call mbr_search_table
-    or a
-    jr nz, @missing
-
-    ; Clear the type in our copy so the next search can find another
-    ; partition of the same type, even if this entry has a zero LBA.
-    ld (bc), a
-    ld a, d
-    or e
-    or h
-    or l
-    ld (iy + 0), hl
-    ld (iy + 2), de
-    jr z, @skip
-    ; BC points at the type. The sector count is eight bytes later.
-    ; Reject a zero length or a last LBA which wraps through sector zero.
-    ld hl, 8
+    ld bc, 8
     add hl, bc
-    ld de, mbr_partition_blocks
-    ld bc, 4
     ldir
-    ld hl, (mbr_partition_blocks)
-    ld de, (mbr_partition_blocks + 2)
-    ld a, h
-    or l
-    or d
-    or e
-    jr z, @skip
-    ld bc, (iy + 0)
-    add hl, bc
-    ex de, hl
-    ld bc, (iy + 2)
-    adc hl, bc
-    jr c, @skip
+    ld hl, (ix + 12)
+    ld (mbr_partition_blocks), hl
+    ld hl, (ix + 14)
+    ld (mbr_partition_blocks + 2), hl
     pop bc
     push bc
+    push ix
+    push iy
+    push iy
+    pop ix
     ld a, b
     call mount_volume
+    pop iy
+    pop ix
     pop bc
-    pop hl
+    ; Preserve success across later empty or invalid slots.
+    inc c
+    dec c
+    jr z, @next
     cp ERR_INVALID_FILESYSTEM
     jr z, @next
-    jr @done
-@skip:
-    pop bc
-    pop hl
-    jr @next
-@missing:
-    pop bc
-    pop hl
-    inc hl
-    cp ERR_NO_SUCH_ENTRY
-    jr z, @next
-@invalid:
-    ld a, ERR_INVALID_FILESYSTEM
-@done:
+    ld c, a
+@next:
+    inc b
+    ld de, VOLUME_VECTOR_SIZE
+    add iy, de
+    ld de, 16
+    add ix, de
+    ld hl, partition_table + 64
+    push ix
+    pop de
+    or a
+    sbc hl, de
+    jp nz, @slot
     ld hl, 0
     ld (mbr_partition_blocks), hl
     ld (mbr_partition_blocks + 2), hl
-    ld hl, 66
-    add hl, sp
-    ld sp, hl
-    ; Keep the partition base only when the volume mounted successfully.
-    or a
-    ret z
-    ld hl, 0
-    ld (iy + 0), hl
-    ld (iy + 2), hl
+    ld a, c
     ret
-;
 
-partition_types:
-  IF CONFIG_KERNEL_ENABLE_ZEALFS_SUPPORT
-    DEFB 'Z'
-  ENDIF
-  IF CONFIG_KERNEL_ENABLE_FAT16_SUPPORT
-    DEFB 0x04, 0x06, 0x0e
-  ENDIF
-    DEFB 0
+@conflict:
+    pop bc
+    ret
+
   ENDIF

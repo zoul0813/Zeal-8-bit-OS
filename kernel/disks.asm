@@ -285,14 +285,7 @@ zos_disks_unmount:
     IF CONFIG_KERNEL_RAW_DISKS
         call to_upper
         jp c, _zos_disks_invalid_param
-        ld hl, _disks_default
-        cp (hl)
-        jr z, @busy
-        ld hl, _vfs_current_dir
-        cp (hl)
-        jr z, @busy
-        ld b, a
-        call zos_disks_get_driver_and_fs
+        call zos_disks_check_detach
         or a
         ret nz
         push bc
@@ -301,6 +294,16 @@ zos_disks_unmount:
         or a
         ret nz
         ld a, b
+
+        ; Remove a preflighted mount from both parallel drive tables.
+        ; Parameters:
+        ;       A - Uppercase letter
+        ; Returns:
+        ;       A - ERR_SUCCESS
+        ; Alters:
+        ;       AF, HL and drive tables
+        PUBLIC zos_disks_clear
+zos_disks_clear:
         sub 'A'
         ld hl, _disks_fs
         push af
@@ -315,6 +318,24 @@ zos_disks_unmount:
         inc hl
         ld (hl), a
         ret
+
+        ; Reject the default and working drives before removing any mount.
+        ; Parameters:
+        ;       A - Uppercase drive letter
+        ; Returns:
+        ;       A - Status, B - Letter, DE - Volume driver, C - Filesystem
+        ; Alters:
+        ;       AF, BC, DE, HL
+        PUBLIC zos_disks_check_detach
+zos_disks_check_detach:
+        ld hl, _disks_default
+        cp (hl)
+        jr z, @busy
+        ld hl, _vfs_current_dir
+        cp (hl)
+        jr z, @busy
+        ld b, a
+        jp zos_disks_get_driver_and_fs
 @busy:
         ld a, ERR_ALREADY_OPENED
     ELSE
