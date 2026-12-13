@@ -70,7 +70,7 @@ jobs:
             https://github.com/Zeal8bit/Zeal-NativeEmulator/releases/download/latest/zeal-native-linux-x64.tar.gz
           tar -xzf zeal-native.tar.gz
           rm -f zeal-native.tar.gz
-          chmod +x zeal-native
+          chmod +x zeal-headless
 
       # The emulator release is dynamically linked against libraylib.so.550,
       # which is not present on the runner. Fetch raylib's official Linux
@@ -97,7 +97,7 @@ jobs:
       # step are visible here (the /src mount is the checkout).
       - name: Run example tests
         env:
-          ZOS_EMULATOR: ${{ github.workspace }}/zeal-native
+          ZOS_EMULATOR: ${{ github.workspace }}/zeal-headless
           ZOS_IMG: ${{ github.workspace }}/artifacts/os/os_with_romdisk.img
         run: |
           mkdir -p junit logs
