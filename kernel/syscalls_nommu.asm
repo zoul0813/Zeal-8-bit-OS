@@ -118,4 +118,5 @@ syscall_map:
         DEFW zos_vfs_swap
         DEFW zos_loader_palloc
         DEFW zos_loader_pfree
+        DEFW zos_vfs_unmount
 zos_syscalls_table_end:

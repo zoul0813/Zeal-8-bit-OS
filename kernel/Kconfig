@@ -175,6 +175,14 @@ menu "Kernel configuration"
                     Use ZealFS version 2, which supports file systems up to 4GB in size.
         endchoice
 
+        config KERNEL_RAW_DISKS
+            bool "Enable direct access to removable disks"
+            depends on KERNEL_TARGET_HAS_MMU && (TARGET_ENABLE_TFCARD || TARGET_ENABLE_COMPACTFLASH)
+            default n
+            help
+                Allow programs to inspect CF and TF cards by driver name,
+                unmount idle volumes and write to unmounted cards exclusively.
+
         config KERNEL_ENABLE_MBR_SUPPORT
             bool "Enable MBR support"
             default y

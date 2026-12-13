@@ -319,6 +319,19 @@ _mount:
     ret
 
 
+    ; zos_err_t unmount(char letter);
+    ; Parameters:
+    ;   A - Drive letter
+    ; Returns:
+    ;   A - Status
+    ; Alters:
+    ;   AF, HL
+    .globl _unmount
+_unmount:
+    ld h, a
+    syscall 27
+    ret
+
     ; void exit(uint8_t retval);
     ; Parameters:
     ;   A - retval

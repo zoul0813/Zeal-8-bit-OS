@@ -113,7 +113,22 @@ typedef enum {
     FS_RAWTABLE = 0,
     FS_ZEALFS   = 1,
     FS_FAT16    = 2,
+    FS_AUTO     = 0xff,  // Detect the filesystem when mounting a removable disk
 } zos_fs_t;
+
+// Raw removable disk ioctls. All sector counts refer to 512-byte blocks.
+#define DISK_GET_INFO 0
+#define DISK_SYNC     1
+
+typedef struct {
+    uint32_t start_lba;        // Mounted volume base, zero for a direct volume
+    uint32_t partition_sectors; // MBR length or zero if no partition selected
+    uint32_t sectors;          // Physical capacity, independent of mount state
+    uint32_t limit;            // Exclusive byte limit of the raw cursor
+    uint16_t sector_size;
+    char     letter;           // Zero while unmounted
+    uint8_t  fs;               // Filesystem ID, valid only when letter is set
+} zos_disk_info_t;
 
 /**
  * @note In the functions below, any pointer, buffer or structure address
@@ -332,11 +347,21 @@ zos_err_t rm(const char* path) CALL_CONV;
  * @param dev Driver's opened dev number that will act as a disk. The dev can be
  *            closed after mounting, this will not affect the mounted disk.
  * @param letter Letter to assign to the new disk (A-Z), not sensitive to case.
- * @param fs File system of the new disk to mount.
+ * @param fs File system of the new disk to mount. FS_AUTO probes the card
+ *           through its sole read-only raw handle, including MBR partitions.
  *
  * @returns ERR_SUCCESS on success, error code else.
  */
 zos_err_t mount(zos_dev_t dev, char letter, zos_fs_t fs) CALL_CONV;
+
+/**
+ * @brief Unmount an idle removable disk before exclusive raw access.
+ * @param letter Drive letter without a colon.
+ * @returns ERR_ALREADY_OPENED if current, default or busy, ERR_NOT_SUPPORTED
+ *          for other devices, or a drive or sync error. ERR_SUCCESS detaches
+ *          the disk until an explicit mount.
+ */
+zos_err_t unmount(char letter) CALL_CONV;
 
 
 /**

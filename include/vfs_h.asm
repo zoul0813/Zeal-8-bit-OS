@@ -20,6 +20,8 @@
                 FS_END,
         }
 
+        DEFC FS_AUTO = 0xff  ; Request detection, never stored as a filesystem ID
+
         ; Standard index in the opened devs table
         DEFC STANDARD_OUTPUT = 0
         DEFC STANDARD_INPUT = 1
@@ -93,6 +95,7 @@
         EXTERN zos_vfs_readdir
         EXTERN zos_vfs_rm
         EXTERN zos_vfs_mount
+        EXTERN zos_vfs_unmount
         EXTERN zos_vfs_dup
         EXTERN zos_vfs_swap
 

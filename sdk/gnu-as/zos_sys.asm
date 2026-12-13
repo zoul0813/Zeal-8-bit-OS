@@ -87,6 +87,19 @@
 
     ; @brief Filesystems supported on Zeal 8-bit OS
     .equ FS_RAWTABLE, 0
+    .equ FS_ZEALFS, 1
+    .equ FS_FAT16, 2
+    .equ FS_AUTO, 255
+    .equ DISK_GET_INFO, 0
+    .equ DISK_SYNC, 1
+    .equ DISK_INFO_SIZE, 20
+    .equ DISK_INFO_START_LBA, 0
+    .equ DISK_INFO_PARTITION_SECTORS, 4
+    .equ DISK_INFO_SECTORS, 8
+    .equ DISK_INFO_LIMIT, 12
+    .equ DISK_INFO_SECTOR_SIZE, 16
+    .equ DISK_INFO_LETTER, 18
+    .equ DISK_INFO_FS, 19
 
     ; @brief Kernel configuration structure size, in bytes.
     ; Its content would be represented like this in C:
@@ -438,6 +451,18 @@
         SYSCALL
     .endm
 
+
+    ; @brief Unmount an idle removable disk.
+    ; Parameters:
+    ;   H - Drive letter
+    ; Returns:
+    ;   A - Status
+    ; Alters:
+    ;   AF, L
+    .macro  UNMOUNT  _
+        ld l, 27
+        SYSCALL
+    .endm
 
     ; @brief Exit the program and give back the hand to the kernel. If the caller program invoked
     ;        EXEC() with `EXEC_PRESERVE_PROGRAM` as the mode, it will be reloaded from RAM after

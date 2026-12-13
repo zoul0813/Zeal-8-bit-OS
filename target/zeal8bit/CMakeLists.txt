@@ -59,6 +59,10 @@ elseif(CONFIG_TARGET_ENABLE_VIDEO)
 endif()
 
 # Optional CF/TF support
+if(CONFIG_KERNEL_RAW_DISKS)
+    list(APPEND srcs rawdisk.asm)
+endif()
+
 if(CONFIG_TARGET_ENABLE_COMPACTFLASH)
     list(APPEND srcs compactflash.asm)
 endif()

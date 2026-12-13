@@ -27,6 +27,22 @@
 
         SECTION KERNEL_FS_TEXT
 
+    IF CONFIG_KERNEL_RAW_DISKS
+        ; Force the next filesystem call to reload geometry and reset both
+        ; chain walks and the cached block, even for the same driver.
+        ; Parameters:
+        ;       None
+        ; Returns:
+        ;       None
+        ; Alters:
+        ;       HL and selected volume
+        PUBLIC zos_fat16_invalidate
+zos_fat16_invalidate:
+        ld hl, 0
+        ld (fat16_disk_driver), hl
+        ret
+    ENDIF
+
         ; Select the disk associated with the current VFS request.
         ; Parameters:
         ;       DE - Disk driver

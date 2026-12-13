@@ -19,6 +19,11 @@
 
         EXTERN _vfs_work_buffer
         EXTERN boot_ready
+    IF CONFIG_KERNEL_RAW_DISKS
+        EXTERN raw_mounted
+        EXTERN raw_detach
+        EXTERN _vfs_current_dir
+    ENDIF
 
         PUBLIC zos_disks_init
 zos_disks_init:
@@ -167,6 +172,9 @@ zos_disks_mount:
         ld hl, _disks_fs
         ADD_HL_A()
         ld (hl), c
+    IF CONFIG_KERNEL_RAW_DISKS
+        call raw_mounted
+    ENDIF
 
     IF CONFIG_KERNEL_LOG_BOOT_MOUNTED_DISKS
         ; If kernel is booting (ready = 0), print the drive letter and filesystem
@@ -265,37 +273,53 @@ _unknown_name: DEFM "?", 0
     ENDIF
 
 
-        ; Unmount the disk of the given letter. It is not possible to unmount the
-        ; default disk. It shall must be changed.
+        ; Remove an idle removable drive. Validate before changing either table.
         ; Parameters:
-        ;       A  - Letter of the disk to unmount
+        ;       A - Drive letter, upper or lower case
         ; Returns:
-        ;       A - ERR_SUCCESS on success
-        ;           ERR_INVALID_PARAMETER if the letter passed is wrong or
-        ;           points to an invalid disk
-        ;           ERR_ALREADY_MOUNTED is the disk to unmount is the default one
+        ;       A - ERR_SUCCESS, ERR_ALREADY_OPENED, invalid drive or device error
         ; Alters:
-        ;       A, HL
+        ;       AF, BC, DE, HL and mount state on success
         PUBLIC zos_disks_unmount
 zos_disks_unmount:
-        ; TODO: empty the VFS for any opened file on the drive to unmount!
-        ld hl, _disks_default
-        cp (hl)
-        jp z, _zos_disks_invalid_param
-        ; Check if the letter is correct now
+    IF CONFIG_KERNEL_RAW_DISKS
         call to_upper
         jp c, _zos_disks_invalid_param
-        ; Calculate the index out of A letter
+        ld hl, _disks_default
+        cp (hl)
+        jr z, @busy
+        ld hl, _vfs_current_dir
+        cp (hl)
+        jr z, @busy
+        ld b, a
+        call zos_disks_get_driver_and_fs
+        or a
+        ret nz
+        push bc
+        call raw_detach
+        pop bc
+        or a
+        ret nz
+        ld a, b
         sub 'A'
+        ld hl, _disks_fs
+        push af
+        ADD_HL_A()
+        ld (hl), 0
+        pop af
         add a
-        ; Unmount the drive
         ld hl, _disks
         ADD_HL_A()
         xor a
         ld (hl), a
         inc hl
         ld (hl), a
-        ; Optimization of ERR_SUCCESS, A is already 0
+        ret
+@busy:
+        ld a, ERR_ALREADY_OPENED
+    ELSE
+        ld a, ERR_NOT_SUPPORTED
+    ENDIF
         ret
 
         PUBLIC zos_disks_get_default
