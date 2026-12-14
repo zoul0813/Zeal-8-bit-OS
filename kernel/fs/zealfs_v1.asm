@@ -26,8 +26,7 @@
     DEFVARS 0 {
         zealfs_magic_t       DS.B 1 ; Must be 'Z' ascii code
         zealfs_version_t     DS.B 1 ; FS version
-        zealfs_bitmap_size_t DS.B 1 ; Number of 256-byte pages in the image. Without counting the first page
-                                    ; which contains the header
+        zealfs_bitmap_size_t DS.B 1 ; Bitmap size in bytes, eight 256-byte pages per byte
         zealfs_free_pages_t  DS.B 1 ; Number of free pages
         zealfs_pages_bitmap  DS.B FS_BITMAP_SIZE ; Bitmap for the free pages. A used page is marked as 1, else 0
         zealfs_reserved_t    DS.B RESERVED_SIZE ; Current number of entries in the root directory
@@ -90,7 +89,9 @@
     EXTERN _vfs_work_buffer
     EXTERN zos_date_getdate_kernel
 
-    SECTION KERNEL_TEXT
+    SECTION KERNEL_FS_TEXT
+
+    INCLUDE "zealfs_mount.asm"
 
 zos_zealfs_init:
     ret

@@ -18,6 +18,10 @@ endif()
 
 list(APPEND KERNEL_SRCS fs/rawtable.asm)
 
+if(CONFIG_TARGET_ENABLE_COMPACTFLASH OR CONFIG_TARGET_ENABLE_TFCARD)
+    list(APPEND KERNEL_SRCS fs/detect.asm fs/volume.asm)
+endif()
+
 if(CONFIG_KERNEL_ENABLE_MBR_SUPPORT)
     list(APPEND KERNEL_SRCS fs/mbr.asm)
 endif()
@@ -28,6 +32,10 @@ if(CONFIG_KERNEL_ENABLE_ZEALFS_SUPPORT)
     elseif(CONFIG_KERNEL_ZEALFS_V2)
         list(APPEND KERNEL_SRCS fs/zealfs_v2.asm)
     endif()
+endif()
+
+if(CONFIG_KERNEL_ENABLE_FAT16_SUPPORT)
+    list(APPEND KERNEL_SRCS fs/fat16/fat16.asm)
 endif()
 
 if(CONFIG_ENABLE_EMULATION_HOSTFS)

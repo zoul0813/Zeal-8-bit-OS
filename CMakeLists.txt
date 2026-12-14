@@ -17,7 +17,8 @@ else()
     unset(config CACHE)  # Clear it so it's not reused
 endif()
 message(STATUS "Using config file: ${CONFIG_FILE}")
-set(CONFIG_ASM "include/osconfig.asm")
+# Different kernel profiles may be built from the same checkout.
+set(CONFIG_ASM "${CMAKE_CURRENT_BINARY_DIR}/osconfig.asm")
 set(VERSION_FILE "${CMAKE_BINARY_DIR}/version.txt")
 
 find_program(PYTHON NAMES python3 REQUIRED)
@@ -54,10 +55,27 @@ if(linkerscript STREQUAL "")
 endif()
 target_sources(${OS_TARGET} PUBLIC ${linkerscript} ${kernel_srcs} ${target_srcs})
 set_source_files_properties(${linkerscript} ${kernel_srcs} ${target_srcs}
-                            OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/${CONFIG_ASM})
+                            OBJECT_DEPENDS ${CONFIG_ASM})
+
+set_property(SOURCE kernel/fs/detect.asm kernel/fs/mbr.asm kernel/fs/volume.asm target/zeal8bit/rawdisk.asm APPEND PROPERTY
+             OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/include/fs/volume_h.asm")
+set_property(SOURCE kernel/fs/mbr.asm target/zeal8bit/rawdisk.asm target/zeal8bit/compactflash.asm
+             target/zeal8bit/tf.asm APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/include/rawdisk_h.asm")
+
+set_property(SOURCE kernel/fs/zealfs_v1.asm kernel/fs/zealfs_v2.asm APPEND PROPERTY
+             OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/kernel/fs/zealfs_mount.asm")
+
+# z80asm assembles the FAT16 modules together so their labels stay private.
+if(CONFIG_KERNEL_ENABLE_FAT16_SUPPORT)
+    foreach(module layout_h volume math cluster path directory read metadata date blocks write entries time)
+        set_property(SOURCE kernel/fs/fat16/fat16.asm APPEND PROPERTY OBJECT_DEPENDS
+                     "${CMAKE_SOURCE_DIR}/kernel/fs/fat16/${module}.asm")
+    endforeach()
+endif()
 
 # Set the include directories
 target_include_directories(${OS_TARGET} PUBLIC
+                           "${CMAKE_CURRENT_BINARY_DIR}"
                            "${CMAKE_SOURCE_DIR}/include/"
                            ${kernel_includes}
                            ${target_includes})
@@ -71,6 +89,9 @@ add_custom_target(menuconfig
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     COMMENT "Launch menuconfig"
 )
+# Switching to an older profile must also regenerate the assembler config.
+configure_file("${CONFIG_FILE}" "${CMAKE_CURRENT_BINARY_DIR}/kernel.conf" COPYONLY)
+
 # Add a target for alldefconfig so that it can be invoked with `cmake --build build --target alldefconfig`
 add_custom_target(alldefconfig
     COMMAND env KCONFIG_CONFIG="os.conf" ${PYTHON_PATH}/alldefconfig
@@ -80,16 +101,30 @@ add_custom_target(alldefconfig
 # Also make `alldefconfig` a command so that the asm config is linked to it. If the build is launched without
 # having the config asm file, this command will be used
 add_custom_command(
-    OUTPUT ${CMAKE_SOURCE_DIR}/${CONFIG_ASM}
-    COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tools/config_to_asm.py ${CONFIG_FILE} ${CMAKE_SOURCE_DIR}/${CONFIG_ASM}
+    OUTPUT ${CONFIG_ASM}
+    COMMAND ${PYTHON} ${CMAKE_SOURCE_DIR}/tools/config_to_asm.py ${CONFIG_FILE} ${CONFIG_ASM}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    DEPENDS ${CONFIG_FILE}
+    DEPENDS ${CONFIG_FILE} ${CMAKE_CURRENT_BINARY_DIR}/kernel.conf ${CMAKE_SOURCE_DIR}/tools/config_to_asm.py
     COMMENT "Generate osconfig.asm"
 )
 
-# Copy the real binary into the output name we want
-add_custom_command(
-    TARGET ${OS_TARGET} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy ${OS_TARGET}_RST_VECTORS.bin ${OS_TARGET}.bin
-    COMMENT "Renaming ${OS_TARGET}_RST_VECTORS.bin → ${OS_TARGET}.bin"
-)
+# z80asm emits a separate binary for each origin. Keep os.bin bootable
+# on its own and place the optional RAM image ahead of the ROM disk.
+if(CONFIG_KERNEL_RAM_IMAGE)
+    if(NOT CONFIG_TARGET_ZEAL_8_BIT OR NOT CONFIG_KERNEL_TARGET_HAS_MMU)
+        message(FATAL_ERROR "The kernel RAM image requires the Zeal 8-bit MMU")
+    endif()
+    if(CONFIG_ENABLE_ROMDISK AND CONFIG_ROMDISK_OFFSET_PAGES LESS 2)
+        message(FATAL_ERROR "The kernel RAM image requires ROM disk offset >= 2")
+    endif()
+    set(pack_kernel "${TOOLS_PATH}/pack_kernel.py")
+    set_property(TARGET ${OS_TARGET} APPEND PROPERTY LINK_DEPENDS "${pack_kernel}")
+    add_custom_command(TARGET ${OS_TARGET} POST_BUILD
+        COMMAND ${PYTHON} "${pack_kernel}" ${OS_TARGET} ${CONFIG_KERNEL_STACK_ADDR}
+        COMMENT "Pack the resident kernel and RAM image"
+        VERBATIM)
+else()
+    add_custom_command(TARGET ${OS_TARGET} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy ${OS_TARGET}_RST_VECTORS.bin ${OS_TARGET}.bin
+        COMMENT "Renaming ${OS_TARGET}_RST_VECTORS.bin → ${OS_TARGET}.bin")
+endif()

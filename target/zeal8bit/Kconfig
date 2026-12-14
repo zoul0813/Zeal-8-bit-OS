@@ -30,25 +30,35 @@ menu "Zeal 8-bit Computer configuration"
             Disable this option to test no-MMU kernel. Video driver will be disabled, standard output will be done through UART.
 
 
+    config KERNEL_RAM_IMAGE
+        bool "Load filesystem drivers into kernel RAM at boot"
+        depends on KERNEL_TARGET_HAS_MMU
+        default n
+        help
+            Reserve the second ROM page for the initial kernel RAM image.
+            Filesystem code starts at 0xCC00 and shares the page with kernel
+            data and the stack. Place the ROM disk at page 2 or later.
+
     config TARGET_ENABLE_TFCARD
         bool
         prompt "Enable TF/microSD card driver"
         default n
-        depends on KERNEL_ENABLE_MBR_SUPPORT && KERNEL_ZEALFS_V2
+        depends on KERNEL_ENABLE_ZEALFS_SUPPORT || KERNEL_ENABLE_FAT16_SUPPORT
         help
             Import the TF card driver in the kernel compilation. If this option is enabled, the TF card will be seen
-            as a disk by the kernel.
-            NOTE: ZealFS v2 and MBR are required!
-
+            as a disk by the kernel. The disk layer detects ZealFS or FAT16 and mounts the disk on T:.
+            With MBR support, primary partitions use T: through W: in slot order.
 
     config TARGET_ENABLE_COMPACTFLASH
         bool
         prompt "Enable CompactFlash driver"
+        depends on KERNEL_ENABLE_ZEALFS_SUPPORT || KERNEL_ENABLE_FAT16_SUPPORT
         default y
         help
             Import the CompactFlash driver in the kernel compilation. If this option is enabled, the CompactFlash will be seen
-            as a disk by the kernel. The address and and the initialization timeout can be configured.
-            NOTE: At the moment, only reads are supported and the CompactFlash must be using `rawtable` filesystem.
+            as a disk by the kernel. The address and the initialization timeout can be configured.
+            The disk layer detects ZealFS or FAT16 and mounts the CompactFlash on C:.
+            With MBR support, primary partitions use C: through F: in slot order.
 
     menu "CompactFlash driver configuration"
         depends on TARGET_ENABLE_COMPACTFLASH

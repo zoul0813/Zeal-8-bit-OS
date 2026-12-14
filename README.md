@@ -159,7 +159,7 @@ Or you can also run following command instead to use the default config:
 cmake --build build --target alldefconfig
 ```
 
-If everything goes well, an `os.conf` file containing the default configuration is generated. It will be converted into `include/osconfig.asm` when the OS is built.
+If everything goes well, an `os.conf` file containing the default configuration is generated. The build generates `osconfig.asm` in the selected build directory so each kernel profile has its own configuration.
 
 ## Building the OS
 
@@ -575,7 +575,9 @@ Even though the OS is completely ROM-able and doesn't need any file system or di
 
 * The second file system, also implemented, is ZealFS (v1). Designed for compact storage solutions ranging from 8KB to 64KB, it supports both reading and writing, as well as files and directories. [Learn more in the dedicated repository](https://github.com/Zeal8bit/ZealFS). **Note:** ZealFS v2 is also available but not enabled by default. You can activate it via `menuconfig`. This updated version supports partitions up to 4GB while maintaining minimal metadata overhead, making it ideal for small flash memory devices.
 
-* The third file system that would be nice to have on Zeal 8-bit OS is FAT16. Very famous, already supported by almost all desktop operating systems, usable on CompactFlash and even SD cards, this is almost a must-have. It has **not** been implemented yet, but it's planned. FAT16 is not perfect though as it is not adapted for small storage, this is why ZealFS is needed.
+* FAT16 supports reading and writing files and directories using 8.3 names. Enable it with `CONFIG_KERNEL_ENABLE_FAT16_SUPPORT`. For files with long names, use the short alias assigned by the host filesystem.
+
+On Zeal 8-bit Computer, the kernel probes sector zero first. A direct filesystem mounts on `C:` for CompactFlash or `T:` for TF. With MBR support enabled, the kernel can also mount all four primary partitions on each disk. Slots 1 through 4 map to `C:` through `F:` and `T:` through `W:` respectively. Empty slots and unsupported types such as FAT32 and exFAT leave gaps in the drive letters.
 
 # Supported targets
 

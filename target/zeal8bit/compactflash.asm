@@ -15,6 +15,17 @@
 
     DEFC CF_DISK_LETTER = 'C'
 
+  IF CONFIG_KERNEL_RAW_DISKS
+    INCLUDE "rawdisk_h.asm"
+    EXTERN raw_open
+    EXTERN raw_read
+    EXTERN raw_write
+    EXTERN raw_seek
+    EXTERN raw_ioctl
+    PUBLIC _cf_driver
+    PUBLIC cf_raw
+  ENDIF
+
     SECTION KERNEL_DRV_TEXT
 cf_init:
   IF CONFIG_TARGET_COMPACTFLASH_TIMEOUT > 0
@@ -52,18 +63,39 @@ cf_ready:
     call wait_for_ready
     ; If A is not zero, 8-bit mode is not supported
     jr nz, _cf_init_not_compatible
-    ; Put disk letter in A, file system in E (rawtable) and driver structure in HL
+
+    ; Register the physical device and its first drive letter.
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    EXTERN cf_volumes
+    ld de, cf_volumes
+  ENDIF
     ld a, CF_DISK_LETTER
-    ld e, FS_RAWTABLE
     ld hl, _cf_driver
-    call zos_disks_mount
-    ; A has the status, return it if error
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld (cf_raw + raw_first_t), a
+    ld (cf_raw + raw_driver_t), hl
+    ld bc, cf_capacity
+    ld (cf_raw + raw_capacity_t), bc
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    ld (cf_raw + raw_vectors_t), de
+  ENDIF
+    call zos_disks_mount_auto
+    ; Keep the raw driver available for a blank disk or a letter
+    ; conflict. A caller can retry FS_AUTO with a different base.
+    cp ERR_ALREADY_MOUNTED
+    jr z, @ready
+    cp ERR_INVALID_FILESYSTEM
+    ret nz
+@ready:
+    xor a
+    ret
+  ELSE
+    call zos_disks_mount_auto
     or a
     ret nz
-    ; Return ERR_DRIVER_HIDDEN as we don't want this driver to be
-    ; directly used by users as a block device (yet?).
     ld a, ERR_DRIVER_HIDDEN
     ret
+  ENDIF
 _cf_init_not_compatible:
     ld hl, _not_compatible
     call zos_log_error
@@ -72,7 +104,11 @@ _cf_init_not_compatible:
 _cf_init_not_found:
     ld hl, _not_found_str
     call zos_log_warning
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld a, ERR_DRIVER_HIDDEN
+  ELSE
     xor a
+  ENDIF
     ret
 _not_compatible: DEFM "CompactFlash: 8-bit mode unsupported\n", 0
 _not_found_str:  DEFM "No CompactFlash found\n", 0
@@ -102,18 +138,26 @@ _cf_timeout:
     ret
 
 
-    ; Open function, called every time a file is opened on this driver
-    ; Note: This function should not attempt to check whether the file exists or not,
-    ;       the filesystem will do it. Instead, it should perform any preparation
-    ;       (if needed) as multiple reads will occur.
+    ; Claim the physical card and check its current capacity.
     ; Parameters:
-    ;       BC - Name of the file to open
-    ;       A  - Flags
+    ;       A - Open flags
     ; Returns:
-    ;       A - ERR_SUCCESS if success, error code else
+    ;       A - ERR_SUCCESS or device, access or capacity error
     ; Alters:
-    ;       A, BC, DE, HL (any of them can be altered, caller-saved)
+    ;       AF, BC, DE, HL and raw cursor
 cf_open:
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld hl, cf_raw
+    jp raw_open
+  ENDIF
+
+    ; Filesystem closes leave the raw descriptor owned by the VFS.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS
+    ; Alters:
+    ;       AF
 cf_close:
 cf_deinit:
     ; Nothing special to do in this case, return success
@@ -121,7 +165,7 @@ cf_deinit:
     ret
 
 
-    ; Read function, called every time the filesystem needs data from the rom disk.
+    ; Read a byte range from the mounted CompactFlash volume.
     ; Parameters:
     ;       A  - DRIVER_OP_HAS_OFFSET (0) if the stack has a 32-bit offset to pop
     ;            DRIVER_OP_NO_OFFSET  (1) if the stack is clean, nothing to pop.
@@ -139,17 +183,23 @@ cf_deinit:
     ;       This function can alter any register.
 _cf_read:
 cf_read:
-    ; Check if the CF is accessed as a disk or a block (not implemented)
     or a
+  IF CONFIG_KERNEL_RAW_DISKS
+    jr z, @volume
+    ld hl, cf_raw
+    jp raw_read
+@volume:
+  ELSE
     jp nz, cf_not_implemented
+  ENDIF
     pop hl
     ld (_cf_upper_addr), hl
     pop hl  ; Lower 16-bit offset
     ; Check the total amount of sectors to process.
     call cf_process_sec_cnt
-    ; ld (_cf_sec_cnt), a
     ; Write to the Compact Flash the LBA address and the sector count
     call cf_prepare_address_and_count
+    ret nz
     ; Wait for the CF to be ready
     push bc
     ld b, 255
@@ -157,8 +207,7 @@ cf_read:
     ; Launch the read command
     ld a, COMMAND_READ_SECTORS
     out (CF_REG_COMMAND), a
-    ld b, 255 ; Give the compact flash some time to perform the read
-    call wait_for_ready
+    call cf_wait_data
     jr nz, _cf_read_error
     ; The first sector has been read, we can ignore the first bytes (if any)
     ld bc, (_cf_ignore_before)
@@ -174,21 +223,20 @@ _cf_read_before_ignore_start:
     or c
     jp nz, _cf_read_before_ignore_start
 _cf_read_ignore_end:
-    ; In theory, we have to calculate the number of bytes remaining in the current sector
-    ; and then check the BUSY flag. In pratice, this would require to calculate the number
-    ; of bytes remaining in the sector, treat them with inir, subtract from BC (size to read)
-    ; and continue. Let's make it simple first.
-    ; TODO: Optimize this part by not checking BUSY flag.
     pop bc
-    push bc ; Keep it on the stack to return it
-    ; TODO: Optimize by using B as a counter.
-    ; BC contains the number of bytes to read.
+    push bc ; Keep the requested byte count for the caller
 _cf_read_data:
-    ; Make sure the CF is not busy
+    ; Between sectors the card may clear DRQ before it asserts BUSY.
+    ; Bound that wait and propagate errors instead of reading stale data.
     in a, (CF_REG_STATUS)
-    ASSERT(STATUS_BUSY_BIT == 7)
-    rlca
-    jr c, _cf_read_data
+    and (1 << STATUS_BUSY_BIT) | (1 << STATUS_DRQ_BIT) | (1 << STATUS_ERR_BIT)
+    cp 1 << STATUS_DRQ_BIT
+    jr z, _cf_read_byte
+    push bc
+    call cf_wait_data
+    pop bc
+    jr nz, _cf_read_error
+_cf_read_byte:
     ; Read the data
     in a, (CF_REG_DATA)
     ld (de), a
@@ -210,8 +258,8 @@ _cf_read_ignore_after:
     or c
     jp nz, _cf_read_ignore_after
 _cf_read_success:
+    call cf_finish_sector
     pop bc
-    xor a
     ret
 _cf_read_error:
     pop bc
@@ -277,61 +325,395 @@ cf_process_sec_cnt:
     ;   [_cf_upper_addr] - Higher 16-bit of the offset/address
     ;   A  - Sector count
     ; Returns:
-    ;   None
+    ;   A - ERR_SUCCESS or ERR_INVALID_OFFSET outside the 28-bit LBA range
     ; Alters:
-    ;   A, HL
+    ;   AF, HL
 cf_prepare_address_and_count:
     push de
     ; Write the sector count
     out (CF_REG_SEC_CNT), a
-    ; Calculate the 24-bit LBA address
+    ; Translate the request before packing the physical 28-bit ATA LBA.
     ld de, (_cf_upper_addr)
-    ex de, hl
-    ; 32-bit address in HLDE, we need to divide the whole address by 512 (sector size)
-    srl h
-    rr l
-    rr d
-    ; Ignore E <=> / 256
-    ld a, d
-    out (CF_REG_LBA_0), a
+    call zos_disk_sector
     ld a, l
-    out (CF_REG_LBA_8), a
+    out (CF_REG_LBA_0), a
     ld a, h
+    out (CF_REG_LBA_8), a
+    ld a, e
     out (CF_REG_LBA_16), a
-    ; Address is always 0, upper are fixed to 0xE0 (drive = 0, lba = 1)
-    ld a, 0xe0
+    ld a, d
+    cp 0x10
+    jr nc, @overflow
+    or 0xe0                 ; Drive 0, LBA mode
     out (CF_REG_LBA_24), a
+    xor a
+    pop de
+    ret
+@overflow:
+    ld a, ERR_INVALID_OFFSET
+    or a
     pop de
     ret
 
 
+    ; Reposition the physical byte cursor.
+    ; Parameters:
+    ;       A - Whence, BCDE - Offset
+    ; Returns:
+    ;       A - Status, BCDE - Resulting position on success
+    ; Alters:
+    ;       AF, BC, DE, HL and cursor
 cf_seek:
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld hl, cf_raw
+    jp raw_seek
+  ENDIF
+
+    ; Query disk geometry or synchronize the card.
+    ; Parameters:
+    ;       C - Command, DE - Result buffer for DISK_GET_INFO
+    ; Returns:
+    ;       A - Status
+    ; Alters:
+    ;       AF, BC, DE, HL and result buffer
 cf_ioctl:
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld hl, cf_raw
+    jp raw_ioctl
+  ENDIF
 cf_not_implemented:
     ld a, ERR_NOT_IMPLEMENTED
     ret
 
-    ; API: Same as the read routine but for write. Not supported for CF (yet?).
+    ; Write a byte range, preserving the rest of the first and last sectors.
+    ; Parameters:
+    ;       A - DRIVER_OP_HAS_OFFSET
+    ;       DE - Source buffer
+    ;       BC - Byte count, at most 16 KiB
+    ;       (SP) - Volume byte offset, high word first, consumed here
+    ; Returns:
+    ;       A - ERR_SUCCESS, ERR_INVALID_OFFSET or device error
+    ;       BC - Bytes written on success
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and sector contents
 cf_write:
     or a
-    ld a, ERR_READ_ONLY
-    ; Directly return if the stack is cleaned
-    ret nz
-    ; Clean the stack
+  IF CONFIG_KERNEL_RAW_DISKS
+    jr z, @volume
+    ld hl, cf_raw
+    jp raw_write
+@volume:
+  ELSE
+    jp nz, cf_not_implemented
+  ENDIF
     pop hl
+    ld (_cf_upper_addr), hl
     pop hl
+    ld a, b
+    or c
+    ret z
+    ; Reject a range whose last byte wraps past the 32-bit volume offset.
+    push bc
+    push hl
+    dec bc
+    add hl, bc
+    ld hl, (_cf_upper_addr)
+    ld bc, 0
+    adc hl, bc
+    pop hl
+    pop bc
+    ld a, ERR_INVALID_OFFSET
+    ret c
+    push bc
+@next:
+    ld (_cf_lower_addr), hl
+    push bc
+    push de
+    ; Limit this piece to 512 - (offset % 512).
+    ld a, h
+    and 1
+    ld h, a
+    ex de, hl
+    ld hl, CF_SECTOR_SIZE
+    sbc hl, de
+    sbc hl, bc
+    jr nc, @piece
+    add hl, bc
+    ld bc, hl
+@piece:
+    pop de
+    push de
+    push bc
+    call cf_write_piece
+    pop bc
+    pop hl
+    or a
+    jr nz, @error
+    ; Advance the source and subtract this piece from the remaining count.
+    add hl, bc
+    ex (sp), hl
+    or a
+    sbc hl, bc
+    pop de
+    jr z, @done
+    ; Another piece starts on the next sector boundary.
+    push hl
+    ld hl, (_cf_lower_addr)
+    add hl, bc
+    pop bc
+    jr nc, @next
+    push hl
+    ld hl, (_cf_upper_addr)
+    inc hl
+    ld (_cf_upper_addr), hl
+    pop hl
+    jr @next
+@error:
+    pop bc
+@done:
+    pop bc
     ret
 
+    ; Merge a partial write into one sector. A full sector goes directly
+    ; from the caller to the card. Only partial writes need stack space.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       DE - Source buffer
+    ;       BC - Nonzero byte count within the current sector
+    ; Returns:
+    ;       A - ERR_SUCCESS or driver error
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and sector contents
+cf_write_piece:
+    ld a, b
+    cp CF_SECTOR_SIZE / 256
+    jp z, cf_write_sector
+    ld hl, -CF_SECTOR_SIZE
+    add hl, sp
+    ld sp, hl
+    push de
+    push bc
+    ex de, hl
+    call cf_read_sector
+    pop bc
+    pop de
+    or a
+    jr nz, @release
+    ld hl, (_cf_lower_addr)
+    ld a, h
+    and 1
+    ld h, a
+    add hl, sp
+    ex de, hl
+    ldir
+    ld hl, 0
+    add hl, sp
+    ex de, hl
+    call cf_write_sector
+@release:
+    ld hl, CF_SECTOR_SIZE
+    add hl, sp
+    ld sp, hl
+    ret
 
+    ; Read a complete sector before modifying any of its bytes.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       DE - Destination for one sector
+    ; Returns:
+    ;       A - ERR_SUCCESS or driver error
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and destination
+cf_read_sector:
+    ld c, COMMAND_READ_SECTORS
+    call cf_start_sector
+    ret nz
+    ex de, hl
+    ld bc, CF_REG_DATA
+    inir
+    inir
+    jr cf_finish_sector
+
+    ; Write one complete sector in 8-bit LBA mode.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       DE - Source for one sector
+    ; Returns:
+    ;       A - ERR_SUCCESS or driver error
+    ; Alters:
+    ;       AF, BC, DE, HL, CF registers and sector contents
+cf_write_sector:
+    ld c, COMMAND_WRITE_SECTORS
+    call cf_start_sector
+    ret nz
+    ex de, hl
+    ld bc, CF_REG_DATA
+    otir
+    otir
+
+    ; Wait for the data phase to end before programming the next LBA.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or ERR_FAILURE on timeout or device error
+    ; Alters:
+    ;       AF, BC
+cf_finish_sector:
+    ld bc, 0
+@complete:
+    in a, (CF_REG_STATUS)
+    and (1 << STATUS_BUSY_BIT) | (1 << STATUS_DRQ_BIT)
+    jr z, @status
+    dec bc
+    ld a, b
+    or c
+    jr nz, @complete
+    jr cf_sector_error
+@status:
+    in a, (CF_REG_STATUS)
+    and (1 << STATUS_DWF_BIT) | (1 << STATUS_ERR_BIT)
+    ret z
+    jr cf_sector_error
+
+    ; Select the sector containing the byte offset and wait for data.
+    ; Parameters:
+    ;       _cf_upper_addr, _cf_lower_addr - Volume byte offset
+    ;       C - Read or write command
+    ; Returns:
+    ;       A - ERR_SUCCESS with Z set, ERR_INVALID_OFFSET or ERR_FAILURE with NZ
+    ; Alters:
+    ;       AF, BC, HL and CF registers
+cf_start_sector:
+    ld hl, (_cf_lower_addr)
+    ld a, 1
+    call cf_prepare_address_and_count
+    ret nz
+    ld a, c
+    out (CF_REG_COMMAND), a
+    ; Wait for a data command to become ready.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS with Z, ERR_FAILURE with NZ
+    ; Alters:
+    ;       AF, BC
+cf_wait_data:
+    ; The card can clear BUSY before asserting DRQ.
+    ld bc, 0
+@wait:
+    in a, (CF_REG_STATUS)
+    bit STATUS_BUSY_BIT, a
+    jr nz, @retry
+    bit STATUS_ERR_BIT, a
+    jr nz, cf_sector_error
+    bit STATUS_DRQ_BIT, a
+    jr z, @retry
+    xor a
+    ret
+@retry:
+    dec bc
+    ld a, b
+    or c
+    jr nz, @wait
+
+    ; Return a failed sector transfer to the caller.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_FAILURE with NZ set
+    ; Alters:
+    ;       AF
+cf_sector_error:
+    ld a, ERR_FAILURE
+    or a
+    ret
+
+  IF CONFIG_KERNEL_RAW_DISKS
+    ; IDENTIFY words 60 and 61 contain the number of addressable sectors.
+    ; Read the complete response before publishing any of its fields.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or device error
+    ; Alters:
+    ;       AF, BC, DE, HL, capacity and flush capability
+cf_capacity:
+    ld a, 1
+    out (CF_REG_SEC_CNT), a
+    ld a, COMMAND_IDENTIFY_DRV
+    out (CF_REG_COMMAND), a
+    call cf_wait_data
+    ret nz
+    ld hl, -CF_SECTOR_SIZE
+    add hl, sp
+    ld sp, hl
+    ld bc, CF_REG_DATA
+    inir
+    inir
+    call cf_finish_sector
+    or a
+    jr nz, @release
+    ld hl, 60 * 2
+    add hl, sp
+    ld de, cf_raw + raw_sectors_t
+    ld bc, 4
+    ldir
+    ld hl, 83 * 2 + 1
+    add hl, sp
+    bit 4, (hl)             ; Word 83 bit 12, FLUSH CACHE supported
+    ld a, 0
+    jr z, @save
+    inc a
+@save:
+    inc a                   ; 0 unknown, 1 unsupported, 2 supported
+    ld (cf_flush), a
+    xor a
+@release:
+    ld hl, CF_SECTOR_SIZE
+    add hl, sp
+    ld sp, hl
+    ret
+
+    ; Each write waits for command completion. Flush volatile data when
+    ; the device supports the additional ATA command.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or device error
+    ; Alters:
+    ;       AF, BC, DE, HL and device capabilities
+    PUBLIC cf_sync
+cf_sync:
+    ; An unmount may precede the first raw open.
+    ld a, (cf_flush)
+    or a
+    jr nz, @known
+    call cf_capacity
+    or a
+    ret nz
+    ld a, (cf_flush)
+@known:
+    dec a
+    ret z
+    ld a, COMMAND_FLUSH_CACHE
+    out (CF_REG_COMMAND), a
+    jp cf_finish_sector
 
     SECTION KERNEL_BSS
-    ; Number of 512 bytes sectors to read
-_cf_sec_cnt: DEFS 1
+cf_flush: DEFS 1
+  ENDIF
+
+    SECTION KERNEL_BSS
+    ; Retain the byte offset across both commands of a partial write.
+_cf_lower_addr: DEFS 2
     ; Number of bytes to ignore during a read
 _cf_ignore_before: DEFS 2
     ; Total number of bytes to ignore after the read is performed (at most 511)
 _cf_ignore_after: DEFS 2
 _cf_upper_addr: DEFS 2
+  IF CONFIG_KERNEL_RAW_DISKS
+cf_raw: DEFS raw_end_t
+  ENDIF
 
     SECTION KERNEL_DRV_VECTORS
 _cf_driver:

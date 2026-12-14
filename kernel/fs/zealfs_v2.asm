@@ -108,7 +108,9 @@
     EXTERN _vfs_work_buffer
     EXTERN zos_date_getdate_kernel
 
-    SECTION KERNEL_TEXT
+    SECTION KERNEL_FS_TEXT
+
+    INCLUDE "zealfs_mount.asm"
 
     ; Get the size of the filesystem header
     ; NOTE: Arithmetic tested and working

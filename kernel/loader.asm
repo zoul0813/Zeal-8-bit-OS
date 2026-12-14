@@ -19,6 +19,10 @@
         EXTERN _zos_default_init
         EXTERN _zos_user_page_1
         EXTERN _zos_user_sp
+    IF CONFIG_KERNEL_RAW_DISKS
+        PUBLIC _stack_entries
+        EXTERN raw_close_owned
+    ENDIF
 
         ; Let's allocate at most 3 pages for a single program (48KB)
         DEFC KERNEL_PAGES_PER_PROGRAM    = 3
@@ -339,6 +343,11 @@ zos_loader_exit:
     IF CONFIG_KERNEL_EXIT_HOOK
         ; target_exit must not alter H (return code)
         call target_exit
+    ENDIF
+    IF CONFIG_KERNEL_RAW_DISKS
+        push hl
+        call raw_close_owned
+        pop hl
     ENDIF
         ; If the first program is exiting, reset the VFS and re-launch the init program
         ld a, (_stack_entries)

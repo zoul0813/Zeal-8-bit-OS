@@ -19,6 +19,15 @@
         EXTERN zos_sys_remap_user_pages
     ENDIF
 
+    IF CONFIG_KERNEL_RAW_DISKS
+        EXTERN raw_find
+        EXTERN raw_close
+        EXTERN raw_check_owner
+        EXTERN raw_mount
+        EXTERN zos_disks_unmount
+        PUBLIC _vfs_current_dir
+        PUBLIC zos_check_buffer_size
+    ENDIF
         EXTERN zos_driver_find_by_name
         EXTERN zos_log_stdout_ready
 
@@ -256,7 +265,9 @@ _zos_vfs_open_driver:
         ld h, b
         ld l, c
         ld b, d
+        push bc ; Name comparison uses BC as its length
         call zos_driver_find_by_name
+        pop bc
         ; If the driver exists, A is 0, else A is positive
         or a
         ; Set the correct return value for A (instead of Failure), it won't modify the flags
@@ -378,6 +389,33 @@ zos_vfs_write_internal:
         ; Tail-call to driver's `read` routine
         jp (hl)
 
+    IF CONFIG_KERNEL_RAW_DISKS
+        ; Release only the exiting program's raw descriptors. The device
+        ; table is shared by a suspended parent and its child.
+        ; Parameters:
+        ;       None
+        ; Returns:
+        ;       None
+        ; Alters:
+        ;       AF, BC, DE, HL and the exiting program's raw descriptors
+        PUBLIC raw_close_owned
+raw_close_owned:
+        ld b, CONFIG_KERNEL_MAX_OPENED_DEVICES
+@next:
+        ld h, b
+        dec h
+        call zos_vfs_get_entry
+        jr nz, @skip
+        call raw_find
+        jr nz, @skip
+        ld h, b
+        dec h
+        call zos_vfs_close
+@skip:
+        djnz @next
+        ret
+    ENDIF
+
         ; Close the given dev number
         ; This should be done as soon as a dev is not required anymore, else, this could
         ; prevent any other `open` to succeed.
@@ -404,6 +442,15 @@ zos_vfs_close:
         push de
         push bc
         jr z, _zos_vfs_close_isfile
+    IF CONFIG_KERNEL_RAW_DISKS
+        ; Only a raw descriptor owns the physical cursor. ZealFS also
+        ; calls the driver close vector when closing an ordinary file.
+        call raw_find
+        jr nz, @driver
+        call raw_close
+        jr _zos_vfs_close_clean_entry
+@driver:
+    ENDIF
         ; Retrieve driver (HL) close function address, in HL.
         GET_DRIVER_CLOSE()
         ; HL now contains the address of driver's close function. Call it
@@ -897,9 +944,37 @@ zos_vfs_mount:
         ld a, ERR_INVALID_PARAMETER
         ret z
         ; The dev is a driver, we can try to mount it directly
+    IF CONFIG_KERNEL_RAW_DISKS
+        call raw_find
+        jp z, raw_mount
+    ENDIF
+        ld a, e
+        cp FS_END
+        jp nc, _zos_vfs_invalid_parameter
         ld a, d ; Letter to mount it on in A register
         jp zos_disks_mount
 
+
+        ; Unmount an idle removable disk without closing other users' files.
+        ; Parameters:
+        ;       H - Drive letter
+        ; Returns:
+        ;       A - ERR_SUCCESS or error code
+        ; Alters:
+        ;       AF, HL
+        PUBLIC zos_vfs_unmount
+zos_vfs_unmount:
+    IF CONFIG_KERNEL_RAW_DISKS
+        push bc
+        push de
+        ld a, h
+        call zos_disks_unmount
+        pop de
+        pop bc
+    ELSE
+        ld a, ERR_NOT_SUPPORTED
+    ENDIF
+        ret
 
         ; Duplicate on dev number to another dev number.
         ; This can be handy to override the standard input or output
@@ -915,6 +990,11 @@ zos_vfs_dup:
         ; Check that the "old" dev is a valid entry
         call zos_vfs_get_entry
         ret nz
+    IF CONFIG_KERNEL_RAW_DISKS
+        ; A removable device owns one cursor. Never alias its close operation.
+        call raw_find
+        jp z, _zos_vfs_invalid_parameter
+    ENDIF
         ; Check that the "new" dev entry is empty
         ld a, e
         cp CONFIG_KERNEL_MAX_OPENED_DEVICES
@@ -1300,8 +1380,12 @@ zos_vfs_get_entry:
         ; Success if HL is not 0. A already contains L.
         or h
         jr z, _zos_vfs_get_entry_invalid_parameter
+    IF CONFIG_KERNEL_RAW_DISKS
+        jp raw_check_owner
+    ELSE
         xor a
         ret
+    ENDIF
 _zos_vfs_get_entry_invalid_parameter:
         ld a, ERR_INVALID_PARAMETER
         or a
@@ -1324,8 +1408,12 @@ zos_vfs_get_entry_addr:
         ld a, h
         or l
         jr z, _zos_vfs_get_entry_invalid_parameter
+    IF CONFIG_KERNEL_RAW_DISKS
+        jp raw_check_owner
+    ELSE
         xor a
         ret
+    ENDIF
 
 
         ; Normalize the absolute NULL-terminated path given in HL while

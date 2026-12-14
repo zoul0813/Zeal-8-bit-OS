@@ -5,24 +5,33 @@
         INCLUDE "osconfig.asm"
         INCLUDE "errors_h.asm"
         INCLUDE "disks_h.asm"
+        INCLUDE "drivers_h.asm"
         INCLUDE "utils_h.asm"
         INCLUDE "vfs_h.asm"
         INCLUDE "strutils_h.asm"
         INCLUDE "fs/rawtable_h.asm"
         INCLUDE "fs/zealfs_h.asm"
         INCLUDE "fs/hostfs_h.asm"
+        INCLUDE "fs/fat16_h.asm"
         INCLUDE "log_h.asm"
 
         SECTION KERNEL_TEXT
 
         EXTERN _vfs_work_buffer
         EXTERN boot_ready
+    IF CONFIG_KERNEL_RAW_DISKS
+        EXTERN raw_mounted
+        EXTERN raw_detach
+        EXTERN _vfs_current_dir
+    ENDIF
 
         PUBLIC zos_disks_init
 zos_disks_init:
+    IF !CONFIG_KERNEL_RAM_IMAGE
         ; Set the default disk to A
         ld a, DISK_DEFAULT_LETTER
         ld (_disks_default), a
+    ENDIF
         ; Empty opened files
         ld a, DISKS_OPN_FILE_MAGIC_FREE
         ld b, CONFIG_KERNEL_MAX_OPENED_FILES
@@ -39,6 +48,74 @@ _zos_disks_init_opened_files:
         ret
     ENDIF
 
+    ; Read an exact byte range using the disk driver's offset convention.
+        ; Parameters:
+        ;       HL - Driver structure
+        ;       BC - Requested count
+        ;       DE - Destination
+        ;       (SP + 2) - Byte offset, low word first, removed by the caller
+        ; Returns:
+        ;       A - ERR_SUCCESS, driver error or ERR_FAILURE for a short read
+        ; Alters:
+        ;       AF, BC, DE, HL and destination
+    PUBLIC zos_disk_read_exact
+zos_disk_read_exact:
+    GET_DRIVER_READ()
+    jr disk_transfer_exact
+;
+
+    ; Write an exact range using the same caller-owned offset as a read.
+        ; Parameters:
+        ;       HL - Disk driver
+        ;       DE - Source buffer
+        ;       BC - Byte count
+        ;       (SP + 2) - Byte offset, low word first
+        ; Returns:
+        ;       A - ERR_SUCCESS, driver error or ERR_FAILURE on a short write
+        ; Alters:
+        ;       AF, BC, DE, HL and disk contents
+    PUBLIC zos_disk_write_exact
+zos_disk_write_exact:
+    GET_DRIVER_WRITE()
+;
+
+    ; Call the selected driver and check the transfer count.
+        ; Parameters:
+        ;       HL - Driver entry point, other arguments as above
+        ; Returns:
+        ;       A - ERR_SUCCESS, driver error or ERR_FAILURE on a short transfer
+        ; Alters:
+        ;       AF, BC, DE, HL and destination
+disk_transfer_exact:
+    push ix
+    push iy
+    push bc
+    push hl
+    pop iy
+    ld ix, 8
+    add ix, sp
+    ; The driver pops the high word, the low word and the return address.
+    ld hl, @done
+    push hl
+    ld hl, (ix + 0)
+    push hl
+    ld hl, (ix + 2)
+    push hl
+    ld a, DRIVER_OP_HAS_OFFSET
+    jp (iy)
+@done:
+    pop hl
+    pop iy
+    pop ix
+    or a
+    ret nz
+    sbc hl, bc
+    ret z
+    ld a, ERR_FAILURE
+    or a
+    ret
+;
+
         ; Mount a disk (driver) to the given letter
         ; Parameters:
         ;       A  - Letter to mount the disk on
@@ -46,10 +123,12 @@ _zos_disks_init_opened_files:
         ;       HL - Pointer to the driver structure. Guaranteed valid by the caller.
         ; Returns:
         ;       A - ERR_SUCCESS on success
-        ;           ERR_ALREADY_MOUNTED if the letter has already on disk mounted on
+        ;           ERR_INVALID_FILESYSTEM if the volume format does not match
+        ;           ERR_ALREADY_MOUNTED if the letter is in use
+        ;           Driver error if the volume could not be read
         ;           ERR_INVALID_PARAMETER if the pointer or the letter passed is wrong
         ; Alters:
-        ;       A
+        ;       AF, VFS work buffer and filesystem cache
         PUBLIC zos_disks_mount
 zos_disks_mount:
         push bc
@@ -73,6 +152,17 @@ zos_disks_mount:
         ld a, (hl)
         or a
         jr nz, _zos_disks_mount_already_mounted
+        ; Let the filesystem validate the volume before publishing the letter.
+        push hl
+        push bc
+        push de
+        ld a, c
+        call _zos_disks_mount_fs
+        pop de
+        pop bc
+        pop hl
+        or a
+        jr nz, _zos_disks_mount_ex_pop_ret
         ; Cell is empty, fill it with the new drive
         ld (hl), d
         dec hl
@@ -82,12 +172,15 @@ zos_disks_mount:
         ld hl, _disks_fs
         ADD_HL_A()
         ld (hl), c
+    IF CONFIG_KERNEL_RAW_DISKS
+        call raw_mounted
+    ENDIF
 
     IF CONFIG_KERNEL_LOG_BOOT_MOUNTED_DISKS
-        ; If kernel is booting (ready = 0), print the mounted disk letter
+        ; If kernel is booting (ready = 0), print the drive letter and filesystem
         ld a, (boot_ready)
         or a
-        call z, _zos_disk_print_mounter_disk
+        call z, _zos_disk_print_mounted_disk
     ENDIF
 
         ; Optimization for ERR_SUCCESS
@@ -98,6 +191,23 @@ _zos_disks_mount_pop_ret:
         pop de
         pop bc
         ret
+        ; Ask the selected filesystem to mount the volume. Rawtable and
+        ; HostFS are mounted explicitly and require no volume probe.
+        ; Parameters:
+        ;       A  - Filesystem identifier
+        ;       DE - Disk driver
+        ; Returns:
+        ;       A - ERR_SUCCESS or filesystem mount error
+        ; Alters:
+        ;       AF, BC, DE, HL, VFS work buffer and filesystem cache
+_zos_disks_mount_fs:
+        cp FS_FAT16
+        jp z, zos_fs_fat16_mount
+        cp FS_ZEALFS
+        jp z, zos_fs_zealfs_mount
+        xor a
+        ret
+
 _zos_disks_mount_invalid_param:
         ld a, ERR_INVALID_PARAMETER
         jr _zos_disks_mount_pop_ret
@@ -107,14 +217,28 @@ _zos_disks_mount_already_mounted:
 
 
     IF CONFIG_KERNEL_LOG_BOOT_MOUNTED_DISKS
-        ; Print the name of the mounted disk on boot
+        ; Print the drive letter and the filesystem registered at boot.
         ; Parameters:
         ;   B - Disk index (0-25)
+        ;   C - Filesystem identifier
         ; Returns:
         ;   None
         ; Alters:
-        ;   A, BC, HL
-_zos_disk_print_mounter_disk:
+        ;   AF, BC, HL and VFS work buffer
+_zos_disk_print_mounted_disk:
+        push de
+        ; strformat takes its arguments from right to left.
+        ld a, c
+        cp FS_END
+        jr c, @lookup
+        ld a, FS_END
+@lookup:
+        add a
+        ld hl, _filesystem_names
+        ADD_HL_A()
+        ld e, (hl)
+        inc hl
+        ld d, (hl)
         push de
         ; Convert the index to an ASCII letter
         ld a, b
@@ -128,42 +252,95 @@ _zos_disk_print_mounter_disk:
         pop de
         ret
 _mounted_msg:
-        DEFM "Disk ", FORMAT_CHAR, " mounted\n", 0
-_mounted_msg_end:
+        DEFM "Disk ", FORMAT_CHAR, " mounted (", FORMAT_STRING, ")\n", 0
+
+        ; Keep the names in the same order as the filesystem IDs in vfs_h.asm.
+_filesystem_names:
+        DEFW _rawtable_name, _zealfs_name, _fat16_name
+    IF CONFIG_ENABLE_EMULATION_HOSTFS
+        DEFW _hostfs_name
+    ENDIF
+        ASSERT($ - _filesystem_names == FS_END * 2)
+        DEFW _unknown_name
+
+_rawtable_name: DEFM "Rawtable", 0
+_zealfs_name: DEFM "ZealFS", 0
+_fat16_name: DEFM "FAT16", 0
+    IF CONFIG_ENABLE_EMULATION_HOSTFS
+_hostfs_name: DEFM "HostFS", 0
+    ENDIF
+_unknown_name: DEFM "?", 0
     ENDIF
 
 
-        ; Unmount the disk of the given letter. It is not possible to unmount the
-        ; default disk. It shall must be changed.
+        ; Remove an idle removable drive. Validate before changing either table.
         ; Parameters:
-        ;       A  - Letter of the disk to unmount
+        ;       A - Drive letter, upper or lower case
         ; Returns:
-        ;       A - ERR_SUCCESS on success
-        ;           ERR_INVALID_PARAMETER if the letter passed is wrong or
-        ;           points to an invalid disk
-        ;           ERR_ALREADY_MOUNTED is the disk to unmount is the default one
+        ;       A - ERR_SUCCESS, ERR_ALREADY_OPENED, invalid drive or device error
         ; Alters:
-        ;       A, HL
+        ;       AF, BC, DE, HL and mount state on success
         PUBLIC zos_disks_unmount
 zos_disks_unmount:
-        ; TODO: empty the VFS for any opened file on the drive to unmount!
-        ld hl, _disks_default
-        cp (hl)
-        jp z, _zos_disks_invalid_param
-        ; Check if the letter is correct now
+    IF CONFIG_KERNEL_RAW_DISKS
         call to_upper
         jp c, _zos_disks_invalid_param
-        ; Calculate the index out of A letter
+        call zos_disks_check_detach
+        or a
+        ret nz
+        push bc
+        call raw_detach
+        pop bc
+        or a
+        ret nz
+        ld a, b
+
+        ; Remove a preflighted mount from both parallel drive tables.
+        ; Parameters:
+        ;       A - Uppercase letter
+        ; Returns:
+        ;       A - ERR_SUCCESS
+        ; Alters:
+        ;       AF, HL and drive tables
+        PUBLIC zos_disks_clear
+zos_disks_clear:
         sub 'A'
+        ld hl, _disks_fs
+        push af
+        ADD_HL_A()
+        ld (hl), 0
+        pop af
         add a
-        ; Unmount the drive
         ld hl, _disks
         ADD_HL_A()
         xor a
         ld (hl), a
         inc hl
         ld (hl), a
-        ; Optimization of ERR_SUCCESS, A is already 0
+        ret
+
+        ; Reject the default and working drives before removing any mount.
+        ; Parameters:
+        ;       A - Uppercase drive letter
+        ; Returns:
+        ;       A - Status, B - Letter, DE - Volume driver, C - Filesystem
+        ; Alters:
+        ;       AF, BC, DE, HL
+        PUBLIC zos_disks_check_detach
+zos_disks_check_detach:
+        ld hl, _disks_default
+        cp (hl)
+        jr z, @busy
+        ld hl, _vfs_current_dir
+        cp (hl)
+        jr z, @busy
+        ld b, a
+        jp zos_disks_get_driver_and_fs
+@busy:
+        ld a, ERR_ALREADY_OPENED
+    ELSE
+        ld a, ERR_NOT_SUPPORTED
+    ENDIF
         ret
 
         PUBLIC zos_disks_get_default
@@ -1382,15 +1559,6 @@ zos_disk_rm:
 
 
         ; Private stub used when a file system is disabled from the menuconfig
-zos_fs_fat16_open:
-zos_fs_fat16_stat:
-zos_fs_fat16_read:
-zos_fs_fat16_close:
-zos_fs_fat16_write:
-zos_fs_fat16_opendir:
-zos_fs_fat16_readdir:
-zos_fs_fat16_mkdir:
-zos_fs_fat16_rm:
 zos_disk_fs_not_supported:
         ld a, ERR_NOT_SUPPORTED
         ret
@@ -1430,9 +1598,15 @@ zos_disk_add_offset_bc:
         inc (hl)
         ret
 
-        SECTION KERNEL_BSS
         ; Letter of the default disk
+    IF CONFIG_KERNEL_RAM_IMAGE
+        SECTION KERNEL_DATA
+_disks_default: DEFB DISK_DEFAULT_LETTER
+        SECTION KERNEL_BSS
+    ELSE
+        SECTION KERNEL_BSS
 _disks_default: DEFS 1
+    ENDIF
 _disks: DEFS DISKS_MAX_COUNT * 2
 _disks_fs: DEFS DISKS_MAX_COUNT
         ; Store the type of file that is being stat-ed
@@ -1440,4 +1614,5 @@ _disks_stat_type: DEFS 1
         ; Structure containing the opened file structure.
         ; Check disk_h.asm file for more info about this
         ; structure.
+        PUBLIC _disk_file_slot
 _disk_file_slot: DEFS CONFIG_KERNEL_MAX_OPENED_FILES * DISKS_OPN_FILE_STRUCT_SIZE

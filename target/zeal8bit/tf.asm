@@ -9,11 +9,6 @@
     INCLUDE "disks_h.asm"
     INCLUDE "tf_h.asm"
     INCLUDE "log_h.asm"
-    INCLUDE "fs/mbr_h.asm"
-
-    INCLUDE "strutils_h.asm"
-
-    EXTERN byte_to_ascii
 
     DEFC TF_DISK_LETTER = 'T'
     DEFC COMMAND0_RETRY = 32
@@ -42,6 +37,17 @@
     ENDM
 
 
+  IF CONFIG_KERNEL_RAW_DISKS
+    INCLUDE "rawdisk_h.asm"
+    EXTERN raw_open
+    EXTERN raw_read
+    EXTERN raw_write
+    EXTERN raw_seek
+    EXTERN raw_ioctl
+    PUBLIC _tf_driver
+    PUBLIC tf_raw
+  ENDIF
+
     SECTION KERNEL_DRV_TEXT
 tf_init:
     ; Map the SPI controller
@@ -57,68 +63,42 @@ tf_init:
     cp TFCARD_ERR_NOT_SUPPORTED
     jr nc, _tf_init_not_compatible
 
-    ; Read a block from the TFcard
-    ; Set the buffer to store the result in
-    ld hl, rd_buf
-    ld (rd_block_arg), hl
-    ; Address of the block (DEHL)
-    ld de, 0
-    ld hl, 0
-    ; Size of the data to read (the rest will be ignored)
-    ld bc, 512
-    xor a   ; No cache
-    call tf_card_read_block
-
-    ; Check the MBR for a ZealFS partition
-    ld hl, rd_buf
-    ld e, 'Z'
-    call mbr_search_partition
-    cp ERR_NO_SUCH_ENTRY
-    jr z, _tf_init_part_not_found
-    cp ERR_INVALID_FILESYSTEM
-    jr z, _tf_init_no_mbr
-
-    ; Save the starting sector LBA
-    ld (_tf_start_lba), hl
-    ld (_tf_start_lba + 2), de
-
-    ld a, l
-    push af
-    ld a, h
-    push af
-    ld a, e
-    push af
-    ld a, d
-    push af
-    ld hl, _addr
-    ld de, rd_buf
-    call strformat
-    ex de, hl
-    call zos_log_info
-
-    ; Register the disk as ZealFS v2
+    ; Invalidate the cache before probing sector zero.
+    ld a, 0xff
+    ld (cache_block_addr + 3), a
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    EXTERN tf_volumes
+    ld de, tf_volumes
+  ENDIF
     ld a, TF_DISK_LETTER
-    ; Put the file system in E (rawtable)
-    ld e, FS_ZEALFS
     ld hl, _tf_driver
-    call zos_disks_mount
-
-    ; Return ERR_DRIVER_HIDDEN as we don't want this driver to be
-    ; directly used by users as a block device (yet?).
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld (tf_raw + raw_first_t), a
+    ld (tf_raw + raw_driver_t), hl
+    ld bc, tf_capacity
+    ld (tf_raw + raw_capacity_t), bc
+  IF CONFIG_KERNEL_ENABLE_MBR_SUPPORT
+    ld (tf_raw + raw_vectors_t), de
+  ENDIF
+    call zos_disks_mount_auto
+    ; Keep the raw driver available for a blank disk or a letter
+    ; conflict. A caller can retry FS_AUTO with a different base.
+    cp ERR_ALREADY_MOUNTED
+    jr z, @ready
+    cp ERR_INVALID_FILESYSTEM
+    ret nz
+@ready:
+    xor a
+    ret
+  ELSE
+    call zos_disks_mount_auto
+    or a
+    ret nz
     ld a, ERR_DRIVER_HIDDEN
     ret
-
-_addr:
-    DEFM "LBA ", FORMAT_U8_HEX, FORMAT_U8_HEX, FORMAT_U8_HEX, FORMAT_U8_HEX, "\n", 0
-
+  ENDIF
 _tf_init_not_compatible:
     ld hl, _not_compatible
-    jr _tf_warn
-_tf_init_part_not_found:
-    ld hl, _part_not_found_str
-    jr _tf_warn
-_tf_init_no_mbr:
-    ld hl, _no_mbr_found
     jr _tf_warn
 _tf_init_not_found:
     ld hl, _not_found_str
@@ -127,10 +107,8 @@ _tf_warn:
     call zos_log_warning
     ld a, b
     ret
-_no_mbr_found: DEFM "TF: no MBR found\n", 0
 _not_compatible: DEFM "TF: incompatible version\n", 0
 _not_found_str:  DEFM "TF: not found\n", 0
-_part_not_found_str:  DEFM "TF: partition not found\n", 0
 
 
 
@@ -433,15 +411,24 @@ tf_card_read_block:
     xor a
     ret
 @_read_different_block:
-    ; The block we are going to read is different than the former one, save it
     pop de
     pop hl
 @_read_different_block_popped:
+    ; Invalidate the old block while filling rd_buf. Only cache the new
+    ; address after a successful read so a failed request can be retried.
+    ld a, 0xFF
+    ld (cache_block_addr + 3), a
+    push hl
+    push de
+    ld bc, 512
+    call @_read_no_cache
+    pop de
+    pop hl
+    or a
+    ret nz
     ld (cache_block_addr), hl
     ld (cache_block_addr + 2), de
-    ; Set the size to 512 if the cache must be used
-    ld bc, 512
-    ; Continue the routine normally
+    ret
 @_read_no_cache:
     push bc
     ; Map the SPI controller
@@ -463,6 +450,7 @@ tf_card_read_block:
     ld c, SPI_REG_CTRL
     ld e, SPI_REG_CTRL_START | SPI_REG_CTRL_CS_START
     ld d, 0xFE
+    ld hl, 0                ; Bound the wait for a data token
 _tf_card_wait_fe:
     ; Start the transfer, E contains the flags to write to the control
     ; register. C contrains the control register address.
@@ -472,7 +460,13 @@ _tf_card_wait_fe:
     ; but it will simplify the logic below
     in a, (SPI_REG_RAM_FROM)
     cp d
-    jp nz, _tf_card_wait_fe
+    jr z, _tf_card_data_ready
+    dec hl
+    ld a, h
+    or l
+    jr nz, _tf_card_wait_fe
+    jp _tf_card_cmd_timeout
+_tf_card_data_ready:
     ; FE received!
     ; Get the total amount of bytes to read (keep it in the stack)
     pop bc
@@ -585,13 +579,14 @@ _tf_card_deassert_pop:
     ;   HL - Number of bytes to ignore
     ;   E - Control register value to start a transfer
 _tf_read_ignore:
-    ; Divide HL by 8, round down sicne it means we read the L % 8 byte above
+    ; Round down. The last eight-byte transfer already consumed the remainder.
     ld a, l
     srl h
     rra
     srl a
     srl a
-    ; Number of 8-byte blocks to read in B
+    ; A 505-511 byte read has no complete transfer left to discard.
+    ret z
     ld b, a
 _ignore_loop:
     ld a, e
@@ -620,10 +615,16 @@ tf_card_write_block:
     pop hl
     pop de
     pop bc
-    ; In case of error, return directly
+    ; A failed partial write may already have changed rd_buf.
     or a
-    ret nz
-    ; Else, check if the software cache needs to be updated
+    jr z, @update
+    push af
+    ld a, 0xff
+    ld (cache_block_addr + 3), a
+    pop af
+    ret
+@update:
+    ; Check if the software cache needs to be updated
     push af
     push hl
     push de
@@ -711,6 +712,7 @@ tf_card_write_block:
     ; Clear the indexes
     ld a, 0x88
     out (SPI_REG_RAM_LEN), a
+    ld bc, 0                ; Limit the wait for programming to complete
 @wait_for_ff:
     ; Start the transfer
     ld a, e
@@ -724,27 +726,37 @@ tf_card_write_block:
     in a, (SPI_REG_RAM_FROM + 7)
     ; If A is 0xFF, it is a success, no need to loop anymore!
     inc a
+    jp z, _tf_send_command_get_reply_deassert
+    dec bc
+    ld a, b
+    or c
     jr nz, @wait_for_ff
-    ; Write is a success, A is already 0
-    jp _tf_send_command_get_reply_deassert
 @write_error:
     ld a, ERR_FAILURE
     ; De-assert the CS line and return
     jp _tf_send_command_get_reply_deassert
 
 
-    ; Open function, called every time a file is opened on this driver
-    ; Note: This function should not attempt to check whether the file exists or not,
-    ;       the filesystem will do it. Instead, it should perform any preparation
-    ;       (if needed) as multiple reads will occur.
+    ; Claim the physical card and check its current capacity.
     ; Parameters:
-    ;       BC - Name of the file to open
-    ;       A  - Flags
+    ;       A - Open flags
     ; Returns:
-    ;       A - ERR_SUCCESS if success, error code else
+    ;       A - ERR_SUCCESS or device, access or capacity error
     ; Alters:
-    ;       A, BC, DE, HL (any of them can be altered, caller-saved)
+    ;       AF, BC, DE, HL and raw cursor
 tf_open:
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld hl, tf_raw
+    jp raw_open
+  ENDIF
+
+    ; Filesystem closes leave the raw descriptor owned by the VFS.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS
+    ; Alters:
+    ;       AF
 tf_close:
 tf_deinit:
     ; Nothing special to do in this case, return success
@@ -752,35 +764,6 @@ tf_deinit:
     ret
 
 
-
-    ; Get the sector out of a 32-bit address.
-    ; WARNING: Made the assumption that sectors are 512 bytes big!
-    ; Parameters:
-    ;   DEHL - 32-bit address to get the block from
-    ; Returns:
-    ;   DEHL - 32-bit block address, accounting for the LBA start!
-    ; Alters:
-    ;   DE, HL
-tf_get_sector:
-    ; Calculate the block to read (DEHL / 512) and store it in `_tf_block`
-    srl d
-    rr  e
-    rr  h
-    ; DEH contains the block to read, put it in DEHL
-    ld l, h
-    ld h, e
-    ld e, d
-    ld d, 0
-    ; Add _tf_start_lba to DEHL
-    push bc
-    ld bc, (_tf_start_lba)
-    add hl, bc
-    ld bc, (_tf_start_lba + 2)
-    ex de, hl
-    adc hl, bc
-    ex de, hl
-    pop bc
-    ret
 
     ; Get the remaining sector size from a physical address
     ; Parameters:
@@ -844,9 +827,15 @@ _hl_smaller:
     ; Alters:
     ;       This function can alter any register.
 tf_read:
-    ; Check if the TF is accessed as a disk or a block (not implemented)
     or a
+  IF CONFIG_KERNEL_RAW_DISKS
+    jr z, @volume
+    ld hl, tf_raw
+    jp raw_read
+@volume:
+  ELSE
     jp nz, tf_not_implemented
+  ENDIF
     ; Get the former mapped device
     in a, (IO_MAPPER_BANK)
     ; Save the parameters temporarily
@@ -882,7 +871,7 @@ tf_read_not_aligned:
     push hl
     ld (_tf_offset_low), hl
     ; Get the sector address in DEHL
-    call tf_get_sector
+    call zos_disk_sector
     ; The size of the data to read is the minimum between given size and the remaining size
     ; on the current sector. Calculate the remaining part of the sector.
     ex (sp), hl
@@ -960,7 +949,7 @@ tf_read_address_aligned:
     ; Jump here if the address to read is aligned on a sector size (512)
     ; The size to read is in both `_tf_size` and BC
     ; The physical address to read is in DEHL, calculate the block address
-    call tf_get_sector
+    call zos_disk_sector
     ; Make the user buffer the destination now
     push hl
     ld hl, (_tf_buffer)
@@ -1041,9 +1030,15 @@ _multiple_blocks_loop_no_carry:
 
     ; API: Same as the read routine.
 tf_write:
-    ; Check if the TF is accessed as a disk or a block (not implemented)
     or a
+  IF CONFIG_KERNEL_RAW_DISKS
+    jr z, @volume
+    ld hl, tf_raw
+    jp raw_write
+@volume:
+  ELSE
     jp nz, tf_not_implemented
+  ENDIF
     ; Get former mapped device
     in a, (IO_MAPPER_BANK)
     ; Save the parameters temporarily
@@ -1077,7 +1072,7 @@ tf_write:
     push hl
     ld (_tf_offset_low), hl
     ; Get the sector address in DEHL
-    call tf_get_sector
+    call zos_disk_sector
     ; The size of the data to read is the minimum between given size and the remaining size
     ; on the current sector. Calculate the remaining part of the sector.
     ex (sp), hl
@@ -1149,7 +1144,7 @@ tf_write:
     ; Jump here if the given address to write is aligned on a sector size (512)
     ; The size is in BC
     ; The physical address to read is in DEHL, calculate the block address
-    call tf_get_sector
+    call zos_disk_sector
     ; Parameters:
     ; DEHL - Block address
     ; BC - Bytes to read
@@ -1265,11 +1260,200 @@ tf_card_write_multiple_blocks:
     ret
 
 
+    ; Reposition the physical byte cursor.
+    ; Parameters:
+    ;       A - Whence, BCDE - Offset
+    ; Returns:
+    ;       A - Status, BCDE - Resulting position on success
+    ; Alters:
+    ;       AF, BC, DE, HL and cursor
 tf_seek:
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld hl, tf_raw
+    jp raw_seek
+  ENDIF
+
+    ; Query disk geometry or synchronize the card.
+    ; Parameters:
+    ;       C - Command, DE - Result buffer for DISK_GET_INFO
+    ; Returns:
+    ;       A - Status
+    ; Alters:
+    ;       AF, BC, DE, HL and result buffer
 tf_ioctl:
+  IF CONFIG_KERNEL_RAW_DISKS
+    ld hl, tf_raw
+    jp raw_ioctl
+  ENDIF
 tf_not_implemented:
     ld a, ERR_NOT_IMPLEMENTED
     ret
+
+  IF CONFIG_KERNEL_RAW_DISKS
+    ; Discard the cached sector whenever rd_buf is reused outside a read.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       None
+    ; Alters:
+    ;       A and cache tag
+    PUBLIC tf_invalidate
+tf_invalidate:
+    ld a, 0xff
+    ld (cache_block_addr + 3), a
+    ret
+
+    ; Obtain the sector count of a block-addressed SDHC/SDXC card.
+    ; Parameters:
+    ;       None
+    ; Returns:
+    ;       A - ERR_SUCCESS or error if the capacity cannot be established
+    ; Alters:
+    ;       AF, BC, DE, HL, rd_buf and capacity
+tf_capacity:
+    in a, (IO_MAPPER_BANK)
+    push af
+    ld a, SPI_CONTROLLER_IDX
+    out (IO_MAPPER_BANK), a
+    call tf_invalidate
+    call @csd
+    ld h, a
+    pop af
+    out (IO_MAPPER_BANK), a
+    ld a, h
+    ret
+@csd:
+    ld de, 0
+    ld hl, 0
+    ld b, 0xff
+    ld a, TF_CMD_MASK | 9
+    call tf_send_command
+    jr z, @failed
+    cp TF_ILL_CMD           ; An illegal command may also set R1 idle
+    jr z, @probe
+    cp 0x04
+    jr z, @probe
+    or a
+    jr nz, @failed
+    call spi_fill_fifo_dummy
+    ld a, 0x81
+    out (SPI_REG_RAM_LEN), a
+    ld bc, 0
+@token:
+    call @byte
+    cp 0xfe
+    jr z, @data
+    dec bc
+    ld a, b
+    or c
+    jr nz, @token
+@failed:
+    ld a, ERR_FAILURE
+    jp _tf_send_command_get_reply_deassert
+@byte:
+    ld a, SPI_REG_CTRL_START | SPI_REG_CTRL_CS_START
+    out (SPI_REG_CTRL), a
+    call spi_wait_idle
+    in a, (SPI_REG_RAM_FROM)
+    ret
+@data:
+    ld hl, rd_buf
+    ld b, 18                ; 16 CSD bytes followed by CRC16
+@read:
+    call @byte
+    ld (hl), a
+    inc hl
+    djnz @read
+    ld a, (rd_buf)
+    and 0xc0
+    cp 0x40
+    jr nz, @failed
+    ; CSD v2 C_SIZE occupies bits 69..48. Capacity is (C_SIZE+1)*1024.
+    ld hl, (rd_buf + 8)
+    ld a, h
+    ld h, l
+    ld l, a
+    ld a, (rd_buf + 7)
+    and 0x3f
+    inc hl
+    ld b, a
+    ld a, h
+    or l
+    jr nz, @shift
+    inc b
+@shift:
+    add hl, hl
+    rl b
+    add hl, hl
+    rl b
+    jr c, @failed
+    xor a
+    ld (tf_raw + raw_sectors_t), a
+    ld (tf_raw + raw_sectors_t + 1), hl
+    ld a, b
+    ld (tf_raw + raw_sectors_t + 3), a
+    xor a
+    jp _tf_send_command_get_reply_deassert
+@probe:
+    ; Some image-backed controllers implement CMD17 but reject CMD9.
+    ; Probe read-only, accepting only an explicit address error as EOF.
+    call _tf_send_command_get_reply_deassert
+    ld hl, rd_buf
+    ld (rd_block_arg), hl
+    ld hl, 0
+    ld de, 0
+    ; Establish a valid lower bound before searching for the last LBA.
+    ld bc, 512
+    xor a
+    call tf_card_read_block
+    or a
+    jp nz, @failed
+    ld hl, 0
+    ld de, 0
+    ld b, 32
+@bit:
+    add hl, hl
+    rl e
+    rl d
+    inc l
+    push bc
+    push de
+    push hl
+    ld a, b
+    dec a
+    jr z, @test
+    ld b, a
+@scale:
+    add hl, hl
+    rl e
+    rl d
+    djnz @scale
+@test:
+    ld bc, 512
+    xor a
+    call tf_card_read_block
+    pop hl
+    pop de
+    pop bc
+    or a
+    jr z, @next
+    and 0xfe
+    cp 0x20                 ; R1 ADDRESS_ERROR
+    jp nz, @failed
+    dec l
+@next:
+    djnz @bit
+    inc hl
+    ld a, h
+    or l
+    jr nz, @save
+    inc de
+@save:
+    ld (tf_raw + raw_sectors_t), hl
+    ld (tf_raw + raw_sectors_t + 2), de
+    xor a
+    ret
+  ENDIF
 
     SECTION KERNEL_BSS
 
@@ -1278,7 +1462,9 @@ _tf_offset_low: DEFS 2
 _tf_buffer: DEFS 2
 _tf_total_size: DEFS 2
 _tf_block: DEFS 3
-_tf_start_lba: DEFS 4
+  IF CONFIG_KERNEL_RAW_DISKS
+tf_raw: DEFS raw_end_t
+  ENDIF
 
     ; Parameters related to block read
 rd_block_arg: DEFS 2

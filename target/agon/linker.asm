@@ -10,6 +10,7 @@
         ; This section, SYSCALL_TABLE, must be aligned on 256
         SECTION SYSCALL_TABLE
         SECTION KERNEL_TEXT
+        SECTION KERNEL_FS_TEXT
         SECTION KERNEL_STRLIB
         SECTION KERNEL_RODATA
         ; Target specific sections

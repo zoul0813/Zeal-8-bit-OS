@@ -19,6 +19,7 @@
 
     ; Public routines. The descriptions are given in the implementation file.
     EXTERN zos_zealfs_init
+    EXTERN zos_zealfs_mount
     EXTERN zos_zealfs_open
     EXTERN zos_zealfs_read
     EXTERN zos_zealfs_write
@@ -29,6 +30,7 @@
     EXTERN zos_zealfs_mkdir
     EXTERN zos_zealfs_rm
 
+    DEFC zos_fs_zealfs_mount   = zos_zealfs_mount
     DEFC zos_fs_zealfs_open    = zos_zealfs_open
     DEFC zos_fs_zealfs_read    = zos_zealfs_read
     DEFC zos_fs_zealfs_write   = zos_zealfs_write
@@ -41,6 +43,7 @@
 
     ELSE ; !CONFIG_KERNEL_ENABLE_ZEALFS_SUPPORT
 
+    DEFC zos_fs_zealfs_mount   = zos_disk_fs_not_supported
     DEFC zos_fs_zealfs_open    = zos_disk_fs_not_supported
     DEFC zos_fs_zealfs_read    = zos_disk_fs_not_supported
     DEFC zos_fs_zealfs_write   = zos_disk_fs_not_supported
